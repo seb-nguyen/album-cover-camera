@@ -1,7 +1,7 @@
 // Camera, hand tracking, pinch-to-stamp, touch controls and recording.
 'use strict';
 const $ = id => document.getElementById(id);
-const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 600, FORGET = 1500, LEFT = 120, SETTLE = 250, GRACE = 600, COOLDOWN = 500, RELEASE = 150;
+const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 400, FORGET = 1500, LEFT = 120, SETTLE = 250, GRACE = 600, COOLDOWN = 500, RELEASE = 150;
 const covers = [ // in the order they stamp
   { kind: 'newjeans', name: 'New Jeans', css: '#263488' }, { kind: 'saturation', name: 'Saturation II', css: '#f4f4f1;color:#0b4fa8' },
   { kind: 'casestudy', name: 'Case Study 01', css: 'linear-gradient(#5d87a8,#e6d8dc);color:#0a0a0c' }, { kind: 'never', name: 'Never Enough', css: 'linear-gradient(#1622bc 20%,#060019 60%)' },
@@ -15,14 +15,15 @@ try {
 } catch {}
 const video = document.createElement('video'); video.muted = true; video.playsInline = true;
 const snap = document.createElement('canvas'), sctx = snap.getContext('2d');
-const small = document.createElement('canvas'), smctx = small.getContext('2d', { willReadFrequently: true });
+const small = document.createElement('canvas'), smctx = small.getContext('2d', { willReadFrequently: true }); // what the cut-out and face trackers see
+const eye = document.createElement('canvas'), ectx = eye.getContext('2d', { willReadFrequently: true }); // what the hand tracker sees
 const tiny = document.createElement('canvas'), tctx = tiny.getContext('2d', { willReadFrequently: true }); tiny.width = 64; tiny.height = 48;
 let gfx, models, stream, mirrored = true, facing = 'user', running = false, oneHand = true;
 let paused = false, panels = [], next = Math.max(0, covers.findIndex(c => !c.off)), box = null, lastStamp = -1e9, locked = false, openSince = 0, recorder = null, clipBlob = null, tipTimer;
 let tune = null, tuning = null; // this person's own pinch levels, and the samples while measuring them
-try { tune = JSON.parse(localStorage.getItem('pinch-levels-3')); } catch {}
+try { tune = JSON.parse(localStorage.getItem('pinch-levels-4')); } catch {}
 const tracks = { left: {}, right: {} };
-const stats = { ms: 0, frames: 0 };
+const stats = { ms: 0, frames: 0, hands: 0, drawn: 0, hz: 0, fps: 0 };
 const light = { lo: 0, hi: 255, gamma: 1, lut: new Uint8ClampedArray(256) };
 
 const say = t => { $('msg').textContent = t; };
@@ -30,9 +31,32 @@ function tip(t, ms = 3000) { $('tip').textContent = t; $('tip').hidden = false; 
 const loadImage = src => new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => no(new Error('Could not load ' + src)); i.src = src; });
 const loadScript = src => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => no(new Error('Could not load ' + src)); document.head.append(s); });
 
-// The three trackers share global names while starting, so they start one after another.
-async function loadModels() {
-  if (models) return models;
+// Current trackers: hands on one thread, cut-out and face on another. Nothing waits for anything else.
+function helper(file, label) {
+  say(`Loading ${label}…`);
+  return new Promise((ok, no) => {
+    const w = new Worker(file, { type: 'module' }), jobs = new Map(); let id = 0;
+    const fail = e => { w.terminate(); no(new Error(e)); }, late = setTimeout(() => fail('too slow to load'), 90000);
+    w.onerror = e => fail(e.message || 'worker failed');
+    w.onmessage = ({ data }) => {
+      if (data.ready) { clearTimeout(late); w.onerror = e => { for (const j of jobs.values()) j.no(new Error(e.message)); jobs.clear(); }; ok(async (canvas, extra) => { const bmp = await createImageBitmap(canvas); return new Promise((ok, no) => { jobs.set(++id, { ok, no }); w.postMessage({ id, bmp, ...extra }, [bmp]); }); }); return; }
+      if (data.picked) { stats.picked = data; return; }
+      const j = jobs.get(data.id); if (!j) { if (data.error) { clearTimeout(late); fail(data.error); } return; }
+      jobs.delete(data.id); data.error ? j.no(new Error(data.error)) : j.ok(data);
+    };
+    w.postMessage({ init: true });
+  });
+}
+let loading; // starts as soon as the page opens, so it is ready sooner after the tap
+const loadModels = () => loading ||= load().catch(e => { loading = null; throw e; });
+async function load() {
+  try {
+    const hands = await helper('hands-worker.js?12' + location.search.replace('?', '&'), 'hand tracking (1 of 2)'), look = await helper('look-worker.js?12', 'the background cut-out (2 of 2)');
+    say('Ready. Your camera picture stays on this device.'); return models = { hands: c => hands(c), look: (c, face) => look(c, { face }) };
+  } catch (e) { console.warn('Using the older trackers:', e); stats.old = String(e?.message || e); return models = await loadOld(); }
+}
+// Older browsers: the previous trackers, one at a time on the main thread.
+async function loadOld() {
   const m = {}, results = {};
   const add = async (key, file, cls, options, label) => {
     say(`Loading ${label}…`);
@@ -45,14 +69,18 @@ async function loadModels() {
   await add('h', 'hands.js', 'Hands', { maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: .5, minTrackingConfidence: .5 }, 'hand tracking (1 of 3)');
   await add('s', 'selfie_segmentation.js', 'SelfieSegmentation', { modelSelection: 1 }, 'the background cut-out (2 of 3)');
   await add('f', 'face_mesh.js', 'FaceMesh', { maxNumFaces: 1, refineLandmarks: false, minDetectionConfidence: .5, minTrackingConfidence: .5 }, 'face tracking (3 of 3)');
-  return models = m;
+  let line = Promise.resolve(); const turn = f => (line = line.then(f, f));
+  return {
+    hands: c => turn(async () => { brighten(c); const r = await m.h(c); return { hands: r?.multiHandLandmarks || [], scores: (r?.multiHandedness || []).map(h => h.score) }; }),
+    look: (c, face) => turn(async () => { brighten(c); const s = await m.s(c); return { image: s?.segmentationMask, face: face ? (await m.f(c))?.multiFaceLandmarks?.[0] || null : null }; }),
+  };
 }
 
 // Pinch state of one hand. Only a real touch counts: near is not enough. The fingers must also have been
 // clearly apart since the last pinch, so a curled hand hovering near the limit cannot set it off.
 function readPinch(t, ratio, now, isNew) {
   t.last = t.now ?? now; t.now = now;
-  const shut = tune?.shut ?? .26, open = tune?.open ?? .35; // measured: a touch mostly reads .11 to .25, nearly touching .30 and up
+  const shut = tune?.shut ?? .28, open = tune?.open ?? .37; // measured: a touch reads .08 to .22, nearly touching .32 and up, open .47 and up
   if (isNew) { t.pinched = ratio < open; t.fresh = false; t.calm = ratio; t.opening = t.closing = 0; return; }
   if (t.pinched) {
     t.calm += (1 - Math.exp((t.last - now) / 77)) * (ratio - t.calm); // by time, so a slow picture reacts as fast
@@ -73,7 +101,7 @@ function readHands(list, now, sure) {
   const W = snap.width, H = snap.height, D = (a, b) => Math.hypot((a.x - b.x) * W, (a.y - b.y) * H, (a.z - b.z) * W * .5);
   // A hand sliding out of the picture is guesswork for the tracker, and so is one it can barely tell left from right.
   const inside = (p, m) => p.x > m && p.x < 1 - m && p.y > m && p.y < 1 - m;
-  let found = (list || []).filter((l, i) => inside(l[4], .015) && inside(l[8], .015) && inside(l[5], .015) && l.filter(p => inside(p, 0)).length >= 16 && !(sure?.[i]?.score < .7)).map(l => {
+  let found = (list || []).filter((l, i) => inside(l[4], .015) && inside(l[8], .015) && inside(l[5], .015) && l.filter(p => inside(p, 0)).length >= 16 && !(sure?.[i] < .7)).map(l => {
     // Two palm measures, so a tilted hand does not look smaller than it is.
     const palm = Math.max(D(l[0], l[9]), 1.3 * D(l[5], l[17]), 1);
     // The tracker's 3D estimate is left out on purpose: it reads .31 to .39 on shut fingers, where the picture reads .08 to .22.
@@ -140,11 +168,12 @@ function resize() {
   if (snap.width === w && snap.height === h) return;
   if (recorder) stopRecording();
   snap.width = w; snap.height = h; $('view').width = w; $('view').height = h;
-  const s = Math.min(1, 640 / Math.max(w, h)); small.width = Math.round(w * s); small.height = Math.round(h * s);
+  const s = Math.min(1, 640 / Math.max(w, h)); small.width = Math.round(w * s); small.height = Math.round(h * s); eye.width = small.width; eye.height = small.height;
 }
 
 // Dark rooms: lift the hidden copy the trackers look at. The picture on screen and in recordings stays dark.
-function brighten() {
+function brighten(canvas) {
+  const ctx = canvas === eye ? ectx : smctx; tctx.drawImage(canvas, 0, 0, 64, 48);
   const d = tctx.getImageData(0, 0, 64, 48).data, h = new Uint32Array(256), n = 64 * 48; let sum = 0;
   for (let i = 0; i < d.length; i += 4) { const y = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8; h[y]++; sum += y; }
   const at = q => { let a = 0; for (let i = 0; i < 256; i++) if ((a += h[i]) >= n * q) return i; return 255; };
@@ -153,9 +182,9 @@ function brighten() {
   const k = stats.frames ? .1 : 1; light.lo += k * (lo - light.lo); light.hi += k * (hi - light.hi); light.gamma += k * (gamma - light.gamma);
   if (light.gamma > .97 && light.hi > 245) return;
   for (let i = 0; i < 256; i++) light.lut[i] = 255 * Math.min(1, Math.max(0, (i - light.lo) / (light.hi - light.lo))) ** light.gamma;
-  const im = smctx.getImageData(0, 0, small.width, small.height), p = im.data, L = light.lut;
+  const im = ctx.getImageData(0, 0, canvas.width, canvas.height), p = im.data, L = light.lut;
   for (let i = 0; i < p.length; i += 4) { p[i] = L[p[i]]; p[i + 1] = L[p[i + 1]]; p[i + 2] = L[p[i + 2]]; }
-  smctx.putImageData(im, 0, 0);
+  ctx.putImageData(im, 0, 0);
 }
 
 // Measure this hand, in this light, open and pinched, and set the limits between the two.
@@ -171,30 +200,44 @@ async function tunePinch() {
     const lo = p[Math.floor(p.length * .8)], hi = o[Math.floor(o.length * .2)];
     if (hi - lo < .12) return tip('Open and pinched looked too alike. Open your fingers wider and try again.', 5000);
     // Never looser than a near touch, however wide this hand opens.
-    const shut = Math.min(.28, Math.max(.24, lo + (hi - lo) * .15)); tune = { shut, open: Math.min(shut + .1, (shut + hi) / 2) };
-    try { localStorage.setItem('pinch-levels-3', JSON.stringify(tune)); } catch {}
-    tip(`Done. Touching ${lo.toFixed(2)}, open ${hi.toFixed(2)}, limit ${shut.toFixed(2)}, ${Math.round(1000 / Math.max(stats.ms, 16))} looks a second.`, 12000);
+    const shut = Math.min(.29, Math.max(.24, lo + (hi - lo) * .15)); tune = { shut, open: Math.min(shut + .1, (shut + hi) / 2) };
+    try { localStorage.setItem('pinch-levels-4', JSON.stringify(tune)); } catch {}
+    tip(`Done. Touching ${lo.toFixed(2)}, open ${hi.toFixed(2)}, limit ${shut.toFixed(2)}, ${Math.round(stats.hz)} looks a second.`, 12000);
   } finally { tuning = null; }
 }
 
-// One frame: freeze the picture, track it, then draw that same picture, so outlines never lag.
-async function step() {
-  if (video.readyState < 2 || !video.videoWidth) return;
-  const t0 = performance.now(); resize();
-  sctx.setTransform(mirrored ? -1 : 1, 0, 0, 1, mirrored ? snap.width : 0, 0); sctx.drawImage(video, 0, 0, snap.width, snap.height);
-  smctx.drawImage(snap, 0, 0, small.width, small.height); tctx.drawImage(small, 0, 0, 64, 48); brighten();
-  const seen = await models.h(small); update(readHands(seen?.multiHandLandmarks, t0, seen?.multiHandedness), t0); showDots();
+const capture = (ctx, c) => { ctx.setTransform(mirrored ? -1 : 1, 0, 0, 1, mirrored ? c.width : 0, 0); ctx.drawImage(video, 0, 0, c.width, c.height); ctx.setTransform(1, 0, 0, 1, 0, 0); };
+// Counts camera frames, so no frame is looked at twice and none is waited for longer than needed.
+let shot = 0, lastTime = -1;
+function watch() { if (video.requestVideoFrameCallback) { const f = () => { shot++; if (running) video.requestVideoFrameCallback(f); }; video.requestVideoFrameCallback(f); } }
+async function fresh(seen) {
+  for (const t0 = performance.now(); running;) {
+    if (video.readyState >= 2 && video.videoWidth) {
+      if (video.requestVideoFrameCallback ? shot !== seen || performance.now() - t0 > 100 : video.currentTime !== lastTime) { lastTime = video.currentTime; return shot; }
+    }
+    await new Promise(r => setTimeout(r, 2));
+  }
+  return seen;
+}
+// Hands: every camera frame the tracker can take, whatever the picture is doing.
+async function handStep() {
+  resize(); capture(ectx, eye); const t = performance.now(), r = await models.hands(eye); stats.look = r.ms;
+  update(readHands(r.hands, t, r.scores), t); showDots(); stats.hands++;
+}
+// Picture: freeze a frame, cut you out of it, then draw that same frame, so outlines never lag.
+async function drawStep() {
+  const t0 = performance.now(); resize(); capture(sctx, snap); tctx.drawImage(snap, 0, 0, 64, 48); const px = tctx.getImageData(0, 0, 64, 48).data;
   const used = panels.map(p => p.cover); if (box) used.push(covers[next]);
   let face = null;
-  // Hands are read on every frame. When the device is slow, the cut-out and the face take turns instead.
-  const wantFace = used.some(c => c.kind === 'gemini' || c.kind === 'saturation'), slow = stats.ms > 45, odd = (stats.n = !stats.n);
-  if (!used.length) stats.cut = false;
-  else if (!stats.cut || !slow || !odd || (!wantFace && stats.ms < 70)) { const r = await models.s(small); if (r) { gfx.upload(gfx.mask, r.segmentationMask); stats.cut = true; } }
-  if (wantFace && (!slow || odd)) { face = (await models.f(small))?.multiFaceLandmarks?.[0] || null; gfx.drawShape(face); }
-  gfx.measure(tctx.getImageData(0, 0, 64, 48).data, 64, 48, face);
-  gfx.upload(gfx.cam, snap); gfx.draw(panels, box, t0 / 1000);
-  stats.ms += .1 * (performance.now() - t0 - stats.ms);
-  stats.frames++; // never swap to the lighter hand model: it reads open fingers as touching
+  if (used.length) {
+    // Slow device: look for the face on every other frame only.
+    const want = used.some(c => c.kind === 'gemini' || c.kind === 'saturation'), now = want && (stats.ms < 50 || (stats.odd = !stats.odd));
+    smctx.drawImage(snap, 0, 0, small.width, small.height); const r = await models.look(small, now);
+    if (r.mask) gfx.uploadMask(r.mask, r.w, r.h); else if (r.image) gfx.upload(gfx.mask, r.image);
+    if (now) { face = r.face; gfx.drawShape(face); }
+  }
+  gfx.measure(px, 64, 48, face); gfx.upload(gfx.cam, snap); gfx.draw(panels, box, t0 / 1000);
+  stats.ms += .1 * (performance.now() - t0 - stats.ms); stats.frames++; stats.drawn++;
 }
 // A dot on each hand turns solid while it counts as pinched. On screen only, never in recordings.
 function showDots() {
@@ -204,14 +247,25 @@ function showDots() {
     if (on) { d.style.transform = `translate(${v.left + (v.width - w) / 2 + t.x * w}px,${v.top + (v.height - h) / 2 + t.y * h}px)`; d.className = t.pinched ? 'dot on' : 'dot'; }
   }
 }
-async function loop() {
-  let bad = 0;
+async function loop(step) {
+  let bad = 0, seen = -1;
   while (running) {
+    seen = await fresh(seen); if (!running) return;
+    // Hands come first: on a slow device the picture leaves the graphics chip some room.
+    if (step === drawStep && stats.look > 40) await new Promise(r => setTimeout(r, Math.min(20, stats.look - 30)));
     try { await step(); bad = 0; } catch (e) {
-      if (++bad < 10) continue;
+      if (++bad < 10) { await new Promise(r => setTimeout(r, 30)); continue; }
       running = false; $('stage').hidden = true; $('start').hidden = false; say('Tracking stopped: ' + (e?.message || e) + ' Reload the page to try again.'); return; }
-    await new Promise(r => requestAnimationFrame(r));
   }
+}
+// Live speed in the corner. Never in recordings.
+function clockSpeed() {
+  let h = stats.hands, d = stats.drawn, t = performance.now();
+  const id = setInterval(() => {
+    if (!running) return clearInterval(id);
+    const now = performance.now(), s = (now - t) / 1000; stats.hz = (stats.hands - h) / s; stats.fps = (stats.drawn - d) / s; h = stats.hands; d = stats.drawn; t = now;
+    $('speed').textContent = `Hands ${Math.round(stats.hz)}/s · Picture ${Math.round(stats.fps)}/s${stats.old ? ' · old tracker' : stats.picked ? ' · ' + stats.picked.picked : ''}`;
+  }, 1000);
 }
 
 async function openCamera() {
@@ -225,7 +279,7 @@ async function begin(open) {
     await open();
     gfx ||= new Renderer($('view'), Object.fromEntries(await Promise.all(IMAGES.map(async n => [n, await loadImage(n + '.png')]))));
     await loadModels();
-    $('start').hidden = true; $('stage').hidden = false; drawCovers(); running = true; loop();
+    $('start').hidden = true; $('stage').hidden = false; drawCovers(); running = true; watch(); loop(handStep); loop(drawStep); clockSpeed();
     tip('Hold up both hands, one high and one low, then pinch.', 6000);
   } catch (e) {
     say(e?.name === 'NotAllowedError' ? 'The camera is blocked here. Open this page in Safari rather than the Claude app, and allow the camera. If you just allowed it, tap Start camera again.'
@@ -309,6 +363,7 @@ async function saveClip() {
 }
 
 $('go').onclick = () => begin(openCamera);
+loadModels().catch(() => {}); // a real failure is reported after the tap
 $('clip').onchange = e => { const f = e.target.files[0]; if (f) openClip(URL.createObjectURL(f)); };
 $('stamp').onclick = () => stamp();
 $('undo').onclick = () => { if (panels.length) { const p = panels.pop(); gfx.free(p); next = inPool(Math.max(0, covers.indexOf(p.cover))); drawCovers(); } };

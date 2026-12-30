@@ -13,7 +13,7 @@ const tiny = document.createElement('canvas'), tctx = tiny.getContext('2d', { wi
 let gfx, models, stream, mirrored = true, facing = 'user', running = false, oneHand = true;
 let panels = [], next = 0, box = null, lastStamp = -1e9, locked = false, openSince = 0, recorder = null, clipBlob = null, tipTimer;
 let tune = null, tuning = null; // this person's own pinch levels, and the samples while measuring them
-try { tune = JSON.parse(localStorage.getItem('pinch-levels-2')); } catch {}
+try { tune = JSON.parse(localStorage.getItem('pinch-levels-3')); } catch {}
 const tracks = { left: {}, right: {} };
 const stats = { ms: 0, frames: 0, lite: false };
 const light = { lo: 0, hi: 255, gamma: 1, lut: new Uint8ClampedArray(256) };
@@ -42,26 +42,26 @@ async function loadModels() {
   return models = m;
 }
 
-// Pinch state of one hand. It learns how wide this hand opens, so a clear squeeze counts even if
-// the fingertips never quite touch. Letting go must last a moment, so jitter in a held pinch is ignored.
+// Pinch state of one hand. Only a real touch counts: near is not enough. The fingers must also have been
+// clearly apart since the last pinch, so a curled hand hovering near the limit cannot set it off.
 function readPinch(t, ratio, now, isNew) {
   t.last = t.now ?? now; t.now = now;
-  const shut = tune?.shut ?? .3, open = tune?.open ?? .39; // measured: a pinch reads about .1 to .2, a relaxed open hand .47 and up
-  if (isNew) { t.pinched = ratio < (shut + open) / 2; t.fresh = false; t.calm = ratio; t.opening = t.closing = 0; return; }
+  const shut = tune?.shut ?? .26, open = tune?.open ?? .35; // measured: a touch mostly reads .11 to .25, nearly touching .30 and up
+  if (isNew) { t.pinched = ratio < open; t.fresh = false; t.calm = ratio; t.opening = t.closing = 0; return; }
   if (t.pinched) {
     t.calm += (1 - Math.exp((t.last - now) / 77)) * (ratio - t.calm); // by time, so a slow picture reacts as fast
     if (t.calm <= open) t.opening = 0;
     else if (!t.opening) t.opening = now;
     else if (now - t.opening >= RELEASE) { t.pinched = false; t.opening = 0; }
   } else {
-    // One blurry frame is not a pinch: it needs a second look, unless the fingers are clearly shut.
+    // A clear touch counts at once. A borderline one needs a second look, so one blurry frame is not a pinch.
     if (!(ratio < shut)) t.closing = 0;
-    else if (!t.closing && ratio > shut * .85) t.closing = 1;
+    else if (!t.closing && ratio > shut * .8) t.closing = 1;
     else { t.pinched = true; t.closing = 0; t.fresh = true; t.closed = now; t.calm = ratio; }
   }
 }
 // A new pinch waits a moment for the other hand, so both need not close on the same frame.
-const pinching = (t, now) => t.fresh && (t.pinched || now - t.closed < GRACE);
+const pinching = (t, now) => t.fresh && (t.pinched || (!oneHand && now - t.closed < GRACE));
 
 function readHands(list, now) {
   const W = snap.width, H = snap.height, D = (a, b) => Math.hypot((a.x - b.x) * W, (a.y - b.y) * H, (a.z - b.z) * W * .5);
@@ -69,7 +69,10 @@ function readHands(list, now) {
     // Two palm measures, so a tilted hand does not look smaller than it is.
     const palm = Math.max(D(l[0], l[9]), 1.3 * D(l[5], l[17]), 1);
     // The tracker's 3D estimate is left out on purpose: it reads .31 to .39 on shut fingers, where the picture reads .08 to .22.
-    return { x: (l[4].x + l[8].x) / 2, y: (l[4].y + l[8].y) / 2, ratio: D(l[4], l[8]) / palm, palm };
+    // In a real touch the joints behind the two fingertips come together as well. Fingertips alone can
+    // look shut when one passes in front of the other, so both distances count equally.
+    const tips = D(l[4], l[8]) / palm, joints = D(l[3], l[7]) / palm - .22;
+    return { x: (l[4].x + l[8].x) / 2, y: (l[4].y + l[8].y) / 2, ratio: Math.max(0, tips + joints) / 2, palm };
   }).sort((a, b) => a.x - b.x);
   const gap = (a, b) => Math.hypot((a.x - b.x) * W, (a.y - b.y) * H);
   // The same hand can be reported twice, and now and then a third one appears.
@@ -150,13 +153,14 @@ async function tunePinch() {
   tuning = [];
   try {
     const o = await take('Hold up one hand, fingers open like you are framing.'); if (!o) return tip('I could not see your hand. Move it closer, palm facing the camera, and try again.', 5000);
-    const p = await take('Now pinch and keep holding.'); if (!p) return tip('I lost your hand while pinching. Turn your palm to the camera and try again.', 5000);
+    const p = await take('Now touch thumb and index finger together and keep holding.'); if (!p) return tip('I lost your hand while pinching. Turn your palm to the camera and try again.', 5000);
     // Compare the least open reading with the least shut one, ignoring stray frames.
     const lo = p[Math.floor(p.length * .8)], hi = o[Math.floor(o.length * .2)];
     if (hi - lo < .12) return tip('Open and pinched looked too alike. Open your fingers wider and try again.', 5000);
-    tune = { shut: lo + (hi - lo) * .3, open: lo + (hi - lo) * .6 };
-    try { localStorage.setItem('pinch-levels-2', JSON.stringify(tune)); } catch {}
-    tip('Done. Pinching is now set to your hand.', 4000);
+    // Never looser than a near touch, however wide this hand opens.
+    const shut = Math.min(.28, Math.max(.24, lo + (hi - lo) * .15)); tune = { shut, open: Math.min(shut + .1, (shut + hi) / 2) };
+    try { localStorage.setItem('pinch-levels-3', JSON.stringify(tune)); } catch {}
+    tip(`Done. Touching ${lo.toFixed(2)}, open ${hi.toFixed(2)}, limit ${shut.toFixed(2)}, ${Math.round(1000 / Math.max(stats.ms, 16))} looks a second${stats.lite ? ', fast mode' : ''}.`, 12000);
   } finally { tuning = null; }
 }
 

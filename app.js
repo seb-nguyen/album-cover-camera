@@ -5,7 +5,8 @@ const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 300, FORGET = 1500, LEFT = 120, BLIN
 const covers = [ // in the order they stamp
   { kind: 'newjeans', name: 'New Jeans', css: '#263488' }, { kind: 'saturation', name: 'Saturation II', css: '#f4f4f1;color:#0b4fa8' },
   { kind: 'casestudy', name: 'Case Study 01', css: 'linear-gradient(#5d87a8,#e6d8dc);color:#0a0a0c' }, { kind: 'never', name: 'Never Enough', css: 'linear-gradient(#1622bc 20%,#060019 60%)' },
-  { kind: 'gemini', name: 'Gemini Rights', css: '#0262ba' }, { kind: 'silk', name: 'Silk Sonic', css: '#c48c59;color:#593630' }];
+  { kind: 'gemini', name: 'Gemini Rights', css: '#0262ba' }, { kind: 'silk', name: 'Silk Sonic', css: '#c48c59;color:#593630' },
+  { kind: 'nightin', name: 'Night In', css: '#3b1838;color:#ffd9a0' }];
 // Which covers are in the pool, and their order, as this person last left them.
 const POOL = 'album-pool', standard = covers.map(c => c.kind);
 try {
@@ -51,7 +52,7 @@ let loading; // starts as soon as the page opens, so it is ready sooner after th
 const loadModels = () => loading ||= load().catch(e => { loading = null; throw e; });
 async function load() {
   try {
-    const hands = await helper('hands-worker.js?14' + location.search.replace('?', '&'), 'hand tracking (1 of 2)'), look = await helper('look-worker.js?14', 'the background cut-out (2 of 2)');
+    const hands = await helper('hands-worker.js?15' + location.search.replace('?', '&'), 'hand tracking (1 of 2)'), look = await helper('look-worker.js?15', 'the background cut-out (2 of 2)');
     say('Ready. Your camera picture stays on this device.'); return models = { hands: c => hands(c), look: (c, face) => look(c, { face }) };
   } catch (e) { console.warn('Using the older trackers:', e); stats.old = String(e?.message || e); return models = await loadOld(); }
 }
@@ -204,7 +205,7 @@ function note(what, more) {
 }
 async function report() {
   const n = w => diary.filter(d => d.includes('s ' + w)).length;
-  const text = [`Pinch report v14: ${n('stamp')} stamped, ${n('near')} almost, ${n('blocked')} blocked`, `Hands ${Math.round(stats.hz)}/s, picture ${Math.round(stats.fps)}/s, ${stats.old ? 'old tracker: ' + stats.old : stats.picked?.picked}`, `Limits ${tune ? 'tuned ' + tune.shut.toFixed(2) + '/' + tune.open.toFixed(2) : 'standard'}, ${oneHand ? 'one hand' : 'both hands'}, ${snap.width}x${snap.height}`, ...diary.slice(-25)].join('\n');
+  const text = [`Pinch report v15: ${n('stamp')} stamped, ${n('near')} almost, ${n('blocked')} blocked`, `Hands ${Math.round(stats.hz)}/s, picture ${Math.round(stats.fps)}/s, ${stats.old ? 'old tracker: ' + stats.old : stats.picked?.picked}`, `Limits ${tune ? 'tuned ' + tune.shut.toFixed(2) + '/' + tune.open.toFixed(2) : 'standard'}, ${oneHand ? 'one hand' : 'both hands'}, ${snap.width}x${snap.height}`, ...diary.slice(-25)].join('\n');
   $('reporttext').textContent = text; $('report').hidden = false; paused = true;
 }
 
@@ -278,7 +279,7 @@ async function drawStep() {
   let face = null;
   if (used.length) {
     // Slow device: look for the face on every other frame only.
-    const want = used.some(c => c.kind === 'gemini' || c.kind === 'saturation'), now = want && (stats.ms < 50 || (stats.odd = !stats.odd));
+    const want = used.some(c => ['gemini', 'saturation', 'nightin'].includes(c.kind)), now = want && (stats.ms < 50 || (stats.odd = !stats.odd));
     smctx.drawImage(snap, 0, 0, small.width, small.height); const r = await models.look(small, now);
     if (r.mask) gfx.uploadMask(r.mask, r.w, r.h); else if (r.image) gfx.upload(gfx.mask, r.image);
     if (now) { face = r.face; gfx.drawShape(face); }

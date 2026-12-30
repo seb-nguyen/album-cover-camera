@@ -6,9 +6,10 @@ void main(){ q=p; uv=rect.xy+p*rect.zw; gl_Position=vec4(uv.x*2.-1.,1.-uv.y*2.,0
 // uv: place in the whole picture. q: place in the panel. Both have y pointing down.
 const HEAD = `#version 300 es
 precision highp float; in vec2 uv; in vec2 q; out vec4 o;
-uniform sampler2D cam, mask, art, shape, pal; uniform vec2 size, full; uniform float gain, thr, time, tone, hasMask, artAspect;
+uniform sampler2D cam, mask, art, shape, pal; uniform vec2 size, full; uniform float gain, thr, time, tone, hasMask, artAspect; uniform vec3 wb; uniform vec4 head;
 vec3 C(vec2 p){ return texture(cam,p).rgb; }
 float L(vec3 c){ return dot(c,vec3(.299,.587,.114)); }
+vec3 W(vec2 p){ return min(C(p)*wb,1.); } // camera with the light's colour cast taken off the skin
 float Y(vec2 p){ return L(C(p)); }
 float M(){ vec2 e=2./full; return (texture(mask,uv).r*2.+texture(mask,uv+e).r+texture(mask,uv-e).r+texture(mask,uv+vec2(e.x,-e.y)).r+texture(mask,uv+vec2(-e.x,e.y)).r)/6.; }
 float H(vec2 p){ vec3 a=fract(vec3(p.xyx)*.1031); a+=dot(a,a.yzx+33.33); return fract((a.x+a.y)*a.z); }
@@ -27,7 +28,7 @@ const SHADERS = {
     vec4 a=texture(art,q); o=vec4(mix(c,a.rgb,a.a),1); }`,
   gemini: ramp('red', [[0, [12, 10, 22]], [40, [48, 14, 14]], [85, [142, 32, 20]], [130, [212, 52, 32]], [185, [246, 74, 46]], [230, [255, 100, 68]], [255, [255, 142, 108]]]) +
     ramp('dark', [[0, [16, 10, 13]], [90, [31, 20, 22]], [170, [74, 56, 54]], [255, [182, 160, 152]]]) + `
-    float cr(vec2 p){ vec3 c=C(p); return (c.r-L(c))*.713*255.; }
+    float cr(vec2 p){ vec3 c=W(p); return (c.r-L(c))*.713*255.; }
     void main(){ vec3 bg=mix(vec3(2,98,186),vec3(0,80,166),q.y)/255.+(H(q*size)-.5)*.012;
     vec2 e=2./full; float d=(cr(uv)+cr(uv+e)+cr(uv-e)+cr(uv+vec2(e.x,-e.y))+cr(uv+vec2(-e.x,e.y)))/5.;
     float skin=smoothstep(tone*.26,tone*.6,d), y=min(Y(uv)*gain,1.);
@@ -72,13 +73,14 @@ class Renderer {
     this.progs = {};
     for (const k in SHADERS) this.progs[k] = this.program(HEAD + SHADERS[k]);
     this.progs.plain = this.program(HEAD + 'void main(){ o=vec4(C(uv),1); }');
+    this.progs.bare = this.program(HEAD + 'void main(){ o=vec4(C(uv),smoothstep(.08,.5,M())); }');
     this.progs.flat = this.program(HEAD + 'void main(){ o=vec4(.314,1.,.235,1); }');
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     this.cam = this.texture(); this.mask = this.texture(); this.shape = this.texture(); this.blank = this.texture();
     this.shapeCv = document.createElement('canvas'); this.shapeCv.width = 640;
-    this.gain = 1; this.thr = .4; this.tone = 22;
+    this.gain = 1; this.thr = .4; this.tone = 22; this.wb = [1, 1, 1]; this.head = [0, 0, 0, 0];
   }
   program(frag) {
     const gl = this.gl, p = gl.createProgram();
@@ -112,7 +114,18 @@ class Renderer {
     this.gain = ease(this.gain, Math.min(2.2, Math.max(.8, 200 / Math.max(peak, 1))), .08);
     this.thr = ease(this.thr, .85 * Math.min(170, Math.max(45, otsu)) / 255, .07);
     if (face) {
-      const v = [50, 280, 205, 425, 4, 195].map(i => { const x = Math.floor(face[i].x * w), y = Math.floor(face[i].y * h); if (x < 0 || y < 0 || x >= w || y >= h) return null; const k = (y * w + x) * 4; return (px[k] - (px[k] * .299 + px[k + 1] * .587 + px[k + 2] * .114)) * .713; }).filter(x => x !== null).sort((a, b) => a - b);
+      // Monitors light a face blue. Work out what brings the cheeks back to a skin colour.
+      const s = [0, 0, 0, 0];
+      for (const i of [50, 280, 205, 425, 4, 195]) { const x = Math.floor(face[i].x * w), y = Math.floor(face[i].y * h); if (x < 0 || y < 0 || x >= w || y >= h) continue; const k = (y * w + x) * 4; s[0] += px[k]; s[1] += px[k + 1]; s[2] += px[k + 2]; s[3]++; }
+      if (s[3] > 2 && s[0] + s[1] + s[2] > 24 * s[3]) {
+        const [r, g, b] = s.map(q => Math.max(q, 1)), cool = Math.min(1, Math.max(0, (1.55 - r / b) / .25)), l = r * .299 + g * .587 + b * .114;
+        const t = [1.23, .95, .76], want = [r, g, b].map((q, i) => 1 + cool * (Math.min(2.2, Math.max(.5, t[i] * l / q)) - 1));
+        this.wb = this.wb.map((q, i) => ease(q, want[i], .1));
+      }
+      const [a, c, m, n] = [10, 152, 234, 454].map(i => face[i]), H = Math.hypot((a.x - c.x) * this.canvas.width, (a.y - c.y) * this.canvas.height), V = Math.hypot((m.x - n.x) * this.canvas.width, (m.y - n.y) * this.canvas.height);
+      const to = [(a.x + c.x) / 2 + .14 * (a.x - c.x), (a.y + c.y) / 2 + .14 * (a.y - c.y), Math.max(V * .68, H * .5) / this.canvas.width, H * .74 / this.canvas.height];
+      this.head = this.head[2] ? this.head.map((q, i) => q + .6 * (to[i] - q)) : to;
+      const v = [50, 280, 205, 425, 4, 195].map(i => { const x = Math.floor(face[i].x * w), y = Math.floor(face[i].y * h); if (x < 0 || y < 0 || x >= w || y >= h) return null; const k = (y * w + x) * 4, [r, g, b] = [0, 1, 2].map(j => Math.min(255, px[k + j] * this.wb[j])); return (r - (r * .299 + g * .587 + b * .114)) * .713; }).filter(x => x !== null).sort((a, b) => a - b);
       if (v.length > 2) this.tone += .1 * (Math.min(47, Math.max(10, v[v.length >> 1])) - this.tone);
     }
     this.ready = true;
@@ -172,14 +185,17 @@ class Renderer {
     [this.cam, this.mask, art, this.shape, pal].forEach((x, i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, x); });
     ['cam', 'mask', 'art', 'shape', 'pal'].forEach((n, i) => u[n] && gl.uniform1i(u[n], i));
     gl.uniform4f(u.rect, r.x, r.y, r.w, r.h);
-    if (u.size) gl.uniform2f(u.size, w, h); if (u.full) gl.uniform2f(u.full, W, H);
+    if (u.size) gl.uniform2f(u.size, w, h); if (u.full) gl.uniform2f(u.full, W, H); if (u.wb) gl.uniform3f(u.wb, ...this.wb); if (u.head) gl.uniform4f(u.head, ...this.head);
     for (const [n, v] of [['gain', this.gain], ['thr', this.thr], ['tone', this.tone], ['time', t], ['artAspect', panel?.cover.aspect || 1]]) if (u[n]) gl.uniform1f(u[n], v);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
   draw(panels, box, t) {
     const gl = this.gl, W = this.canvas.width, H = this.canvas.height; gl.viewport(0, 0, W, H);
     this.quad('plain', { x: 0, y: 0, w: 1, h: 1 }, null, t);
-    panels.forEach((p, i) => { const r = p.rect; if (!panels.slice(i + 1).some(({ rect: b }) => r.x >= b.x && r.y >= b.y && r.x + r.w <= b.x + b.w && r.y + r.h <= b.y + b.h)) this.quad(p.cover.kind, r, p, t); });
+    panels.forEach((p, i) => {
+      // You only ever wear the newest cover: older ones stay behind you, never on you.
+      if (i && i === panels.length - 1) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); this.quad('bare', { x: 0, y: 0, w: 1, h: 1 }, null, t); gl.disable(gl.BLEND); }
+      const r = p.rect; if (!panels.slice(i + 1).some(({ rect: b }) => r.x >= b.x && r.y >= b.y && r.x + r.w <= b.x + b.w && r.y + r.h <= b.y + b.h)) this.quad(p.cover.kind, r, p, t); });
     if (box) { const a = 3 / W, b = 3 / H, { x, y, w, h } = box; for (const r of [{ x, y, w, h: b }, { x, y: y + h - b, w, h: b }, { x, y, w: a, h }, { x: x + w - a, y, w: a, h }]) this.quad('flat', r, null, t); }
   }
   free(panel) { if (panel.art && panel.cover.kind !== 'image') this.gl.deleteTexture(panel.art); }

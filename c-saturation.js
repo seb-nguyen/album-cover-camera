@@ -1,11 +1,13 @@
 // Saturation II: you, leaning out of the window of an overexposed white car.
 'use strict';
-SHADERS.saturation = `float cr(vec2 p){ vec3 c=C(p); return (c.r-L(c))*.713*255.; }
+SHADERS.saturation = `float cr(vec2 p){ vec3 c=W(p); return (c.r-L(c))*.713*255.; }
   void main(){ vec2 px=q*size, e=2./full;
   float n=H(floor(px*.8))-.5, m=M();
   float d=(cr(uv)+cr(uv+e)+cr(uv-e)+cr(uv+vec2(e.x,-e.y))+cr(uv+vec2(-e.x,e.y)))/5.;
   float skin=smoothstep(tone*.26,tone*.6,d);
-  vec3 k=min(C(uv)*gain*1.12,1.); float y=L(k);
+  // Whatever the light, a face is never dyed.
+  if(head.z>0.) skin=max(skin,1.-smoothstep(.82,1.08,length((uv-head.xy)/head.zw)));
+  vec3 k=min(mix(C(uv),W(uv),skin)*gain*1.12,1.); float y=L(k);
   vec3 s=clamp(mix(vec3(y),k,1.12)*.82,0.,1.); s=mix(s,s*s*(3.-2.*s),.8)*vec3(1.02,1.,.93);
   float b=clamp(y*1.7,0.,1.);
   vec3 blue=b<.5?mix(vec3(.02,.03,.07),vec3(.0,.33,.72),b*2.):mix(vec3(.0,.33,.72),vec3(.72,.92,1.),b*2.-1.);

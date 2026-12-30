@@ -1,7 +1,7 @@
 // Camera, hand tracking, pinch-to-stamp, touch controls and recording.
 'use strict';
 const $ = id => document.getElementById(id);
-const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 500, FORGET = 1500, GRACE = 600, COOLDOWN = 500, RELEASE = 150;
+const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 900, FORGET = 1500, GRACE = 600, COOLDOWN = 500, RELEASE = 150;
 const covers = [ // in the order they stamp
   { kind: 'newjeans', name: 'New Jeans', css: '#263488' }, { kind: 'saturation', name: 'Saturation II', css: '#f4f4f1;color:#0b4fa8' },
   { kind: 'casestudy', name: 'Case Study 01', css: 'linear-gradient(#5d87a8,#e6d8dc);color:#0a0a0c' }, { kind: 'never', name: 'Never Enough', css: 'linear-gradient(#1622bc 20%,#060019 60%)' },
@@ -36,7 +36,7 @@ async function loadModels() {
     m[key + 'Set'] = o => s.setOptions(o);
     m[key] = async image => { results[key] = null; await s.send({ image }); return results[key]; };
   };
-  await add('h', 'hands.js', 'Hands', { maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: .4, minTrackingConfidence: .4 }, 'hand tracking (1 of 3)');
+  await add('h', 'hands.js', 'Hands', { maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: .4, minTrackingConfidence: .25 }, 'hand tracking (1 of 3)');
   await add('s', 'selfie_segmentation.js', 'SelfieSegmentation', { modelSelection: 1 }, 'the background cut-out (2 of 3)');
   await add('f', 'face_mesh.js', 'FaceMesh', { maxNumFaces: 1, refineLandmarks: false, minDetectionConfidence: .5, minTrackingConfidence: .5 }, 'face tracking (3 of 3)');
   return models = m;
@@ -46,17 +46,16 @@ async function loadModels() {
 // the fingertips never quite touch. Letting go must last a moment, so jitter in a held pinch is ignored.
 function readPinch(t, ratio, now, isNew) {
   t.last = t.now ?? now; t.now = now;
-  const shut = tune?.shut ?? .32, open = tune?.open ?? .5;
-  if (isNew) { t.pinched = ratio < (shut + open) / 2; t.fresh = false; t.high = t.calm = ratio; t.opening = t.closing = 0; return; }
+  const shut = tune?.shut ?? .3, open = tune?.open ?? .39; // measured: a pinch reads about .1 to .2, a relaxed open hand .47 and up
+  if (isNew) { t.pinched = ratio < (shut + open) / 2; t.fresh = false; t.calm = ratio; t.opening = t.closing = 0; return; }
   if (t.pinched) {
     t.calm += (1 - Math.exp((t.last - now) / 77)) * (ratio - t.calm); // by time, so a slow picture reacts as fast
     if (t.calm <= open) t.opening = 0;
     else if (!t.opening) t.opening = now;
-    else if (now - t.opening >= RELEASE) { t.pinched = false; t.high = ratio; t.opening = 0; }
+    else if (now - t.opening >= RELEASE) { t.pinched = false; t.opening = 0; }
   } else {
-    t.high = Math.max(t.high * .99, ratio);
     // One blurry frame is not a pinch: it needs a second look, unless the fingers are clearly shut.
-    if (!(ratio < shut || (!tune && ratio < .45 && ratio < t.high * .5))) t.closing = 0;
+    if (!(ratio < shut)) t.closing = 0;
     else if (!t.closing && ratio > shut * .7) t.closing = 1;
     else { t.pinched = true; t.closing = 0; t.fresh = true; t.closed = now; t.calm = ratio; }
   }
@@ -172,7 +171,7 @@ async function step() {
   const used = panels.map(p => p.cover); if (box) used.push(covers[next]);
   let face = null;
   if (used.length) { const r = await models.s(small); if (r) gfx.upload(gfx.mask, r.segmentationMask); }
-  if (used.some(c => c.kind === 'gemini')) {
+  if (used.some(c => c.kind === 'gemini' || c.kind === 'saturation')) {
     // On a slow device, look for the face every other frame so pinches are checked more often.
     if (stats.ms < 50 || (stats.n = !stats.n)) { face = (await models.f(small))?.multiFaceLandmarks?.[0] || null; gfx.drawShape(face); }
   }

@@ -1,7 +1,7 @@
 // Camera, hand tracking, pinch-to-stamp, touch controls and recording.
 'use strict';
 const $ = id => document.getElementById(id);
-const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 200, CLOSE = .25, OPEN = .40;
+const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 500, FORGET = 1500, GRACE = 600, COOLDOWN = 500;
 const covers = [
   { kind: 'silk', name: 'Silk Sonic', css: '#c48c59;color:#593630' }, { kind: 'gemini', name: 'Gemini Rights', css: '#0262ba' },
   { kind: 'never', name: 'Never Enough', css: 'linear-gradient(#1622bc 20%,#060019 60%)' }, { kind: 'red', name: 'Red', css: '#ed3d35' }];
@@ -9,8 +9,8 @@ const video = document.createElement('video'); video.muted = true; video.playsIn
 const snap = document.createElement('canvas'), sctx = snap.getContext('2d');
 const small = document.createElement('canvas'), smctx = small.getContext('2d', { willReadFrequently: true });
 const tiny = document.createElement('canvas'), tctx = tiny.getContext('2d', { willReadFrequently: true }); tiny.width = 64; tiny.height = 48;
-let gfx, models, stream, mirrored = true, facing = 'user', running = false, oneHand = false;
-let panels = [], next = 0, box = null, armed = false, recorder = null, clipBlob = null, tipTimer;
+let gfx, models, stream, mirrored = true, facing = 'user', running = false, oneHand = true;
+let panels = [], next = 0, box = null, lastStamp = -1e9, recorder = null, clipBlob = null, tipTimer;
 const tracks = { left: {}, right: {} };
 const stats = { ms: 0 };
 
@@ -31,48 +31,70 @@ async function loadModels() {
     await s.initialize();
     m[key] = async image => { results[key] = null; await s.send({ image }); return results[key]; };
   };
-  await add('h', 'hands.js', 'Hands', { maxNumHands: 2, modelComplexity: 0, minDetectionConfidence: .5, minTrackingConfidence: .5 }, 'hand tracking (1 of 3)');
+  await add('h', 'hands.js', 'Hands', { maxNumHands: 2, modelComplexity: 0, minDetectionConfidence: .4, minTrackingConfidence: .4 }, 'hand tracking (1 of 3)');
   await add('s', 'selfie_segmentation.js', 'SelfieSegmentation', { modelSelection: 1 }, 'the background cut-out (2 of 3)');
   await add('f', 'face_mesh.js', 'FaceMesh', { maxNumFaces: 1, refineLandmarks: false, minDetectionConfidence: .5, minTrackingConfidence: .5 }, 'face tracking (3 of 3)');
   return models = m;
 }
 
+// Pinch state of one hand. It learns how wide this hand opens, so a clear squeeze counts even if
+// the fingertips never quite touch, and a small release is enough to be ready for the next pinch.
+function readPinch(t, ratio, now, isNew) {
+  if (isNew) { t.pinched = ratio < .32; t.fresh = false; t.high = t.low = ratio; return; }
+  if (t.pinched) {
+    t.low = Math.min(t.low, ratio);
+    if (ratio > .5 || (ratio > .3 && ratio > t.low * 1.8)) { t.pinched = false; t.high = ratio; }
+  } else {
+    t.high = Math.max(t.high * .99, ratio);
+    if (ratio < .32 || (ratio < .45 && ratio < t.high * .5)) { t.pinched = true; t.fresh = true; t.closed = now; t.low = ratio; }
+  }
+}
+// A new pinch waits a moment for the other hand, so both need not close on the same frame.
+const pinching = (t, now) => t.fresh && (t.pinched || now - t.closed < GRACE);
+
 function readHands(list, now) {
-  const W = snap.width, H = snap.height, D = (a, b) => Math.hypot((a.x - b.x) * W, (a.y - b.y) * H, (a.z - b.z) * W);
-  let found = (list || []).map(l => { const palm = Math.max(D(l[0], l[9]), 1); return { x: (l[4].x + l[8].x) / 2, y: (l[4].y + l[8].y) / 2, ratio: D(l[4], l[8]) / palm, palm }; }).sort((a, b) => a.x - b.x);
+  const W = snap.width, H = snap.height, D = (a, b) => Math.hypot((a.x - b.x) * W, (a.y - b.y) * H, (a.z - b.z) * W * .5);
+  let found = (list || []).map(l => {
+    // Two palm measures, so a tilted hand does not look smaller than it is.
+    const palm = Math.max(D(l[0], l[9]), 1.3 * D(l[5], l[17]), 1);
+    return { x: (l[4].x + l[8].x) / 2, y: (l[4].y + l[8].y) / 2, ratio: D(l[4], l[8]) / palm, palm };
+  }).sort((a, b) => a.x - b.x);
   const gap = (a, b) => Math.hypot((a.x - b.x) * W, (a.y - b.y) * H);
   // The same hand can be reported twice, and now and then a third one appears.
   found = found.filter((f, i) => !found.slice(0, i).some(o => gap(o, f) < .3 * o.palm));
   if (found.length > 2) found = [found[0], found[found.length - 1]];
-  const alive = t => t.seen !== undefined && now - t.seen <= HOLD;
+  const within = (t, ms) => t.seen !== undefined && now - t.seen <= ms;
   let sides = ['left', 'right'];
   if (found.length === 1) {
-    const near = sides.filter(s => alive(tracks[s])).sort((a, b) => gap(found[0], tracks[a]) - gap(found[0], tracks[b]))[0];
+    const near = sides.filter(s => within(tracks[s], FORGET)).sort((a, b) => gap(found[0], tracks[a]) - gap(found[0], tracks[b]))[0];
     sides = [near && gap(found[0], tracks[near]) < 2 * found[0].palm ? near : found[0].x < .5 ? 'left' : 'right'];
   }
   found.forEach((f, i) => {
     const t = tracks[sides[i]];
-    if (!alive(t)) { t.x = f.x; t.y = f.y; t.pinched = false; }
+    // A hand lost mid-pinch keeps its state for a while, so the pinch still counts when it returns.
+    readPinch(t, f.ratio, now, !within(t, FORGET));
+    if (!within(t, HOLD)) { t.x = f.x; t.y = f.y; }
     else { const a = Math.min(1, .3 + 4 * gap(f, t) / f.palm); t.x += a * (f.x - t.x); t.y += a * (f.y - t.y); }
-    t.pinched = f.ratio < (t.pinched ? OPEN : CLOSE); t.seen = now;
+    t.seen = now;
   });
-  return ['left', 'right'].map(s => tracks[s]).filter(alive);
+  return ['left', 'right'].map(s => tracks[s]).filter(t => within(t, HOLD));
 }
 
-function update(hands) {
+function update(hands, now) {
   box = null;
-  if (hands.length < 2) { armed = false; return; }
+  if (hands.length < 2) return;
   const c = v => Math.min(1, Math.max(0, v)), [a, b] = hands;
   const x0 = c(Math.min(a.x, b.x)), x1 = c(Math.max(a.x, b.x)), y0 = c(Math.min(a.y, b.y)), y1 = c(Math.max(a.y, b.y));
   if (x1 - x0 > MIN_BOX && y1 - y0 > MIN_BOX) box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-  if (!a.pinched && !b.pinched) armed = true;
-  else if (armed && box && (oneHand || (a.pinched && b.pinched))) stamp();
+  const p = pinching(a, now), q = pinching(b, now);
+  if (box && now - lastStamp > COOLDOWN && (oneHand ? p || q : p && q)) stamp(now);
 }
-function stamp() {
+function stamp(now = performance.now()) {
   if (!box) { tip('Hold up both hands first, so the green box shows.'); return; }
   panels.push({ cover: covers[next], rect: { ...box } });
   if (panels.length > MAX_PANELS) gfx.free(panels.shift());
-  next = (next + 1) % covers.length; armed = false; drawCovers();
+  next = (next + 1) % covers.length; drawCovers();
+  lastStamp = now; tracks.left.fresh = tracks.right.fresh = false;
 }
 
 function resize() {
@@ -89,14 +111,25 @@ async function step() {
   const t0 = performance.now(); resize();
   sctx.setTransform(mirrored ? -1 : 1, 0, 0, 1, mirrored ? snap.width : 0, 0); sctx.drawImage(video, 0, 0, snap.width, snap.height);
   smctx.drawImage(snap, 0, 0, small.width, small.height);
-  update(readHands((await models.h(small))?.multiHandLandmarks, t0));
+  update(readHands((await models.h(small))?.multiHandLandmarks, t0), t0); showDots();
   const used = panels.map(p => p.cover); if (box) used.push(covers[next]);
   let face = null;
   if (used.length) { const r = await models.s(small); if (r) gfx.upload(gfx.mask, r.segmentationMask); }
-  if (used.some(c => c.kind === 'gemini')) { face = (await models.f(small))?.multiFaceLandmarks?.[0] || null; gfx.drawShape(face); }
+  if (used.some(c => c.kind === 'gemini')) {
+    // On a slow device, look for the face every other frame so pinches are checked more often.
+    if (stats.ms < 50 || (stats.n = !stats.n)) { face = (await models.f(small))?.multiFaceLandmarks?.[0] || null; gfx.drawShape(face); }
+  }
   tctx.drawImage(small, 0, 0, 64, 48); gfx.measure(tctx.getImageData(0, 0, 64, 48).data, 64, 48, face);
   gfx.upload(gfx.cam, snap); gfx.draw(panels, box, t0 / 1000);
   stats.ms += .1 * (performance.now() - t0 - stats.ms);
+}
+// A dot on each hand turns solid while it counts as pinched. On screen only, never in recordings.
+function showDots() {
+  const v = $('view').getBoundingClientRect(), k = Math.min(v.width / snap.width, v.height / snap.height), w = snap.width * k, h = snap.height * k;
+  for (const s of ['left', 'right']) {
+    const t = tracks[s], d = $('dot-' + s), on = t.seen !== undefined && performance.now() - t.seen < HOLD; d.hidden = !on;
+    if (on) { d.style.transform = `translate(${v.left + (v.width - w) / 2 + t.x * w}px,${v.top + (v.height - h) / 2 + t.y * h}px)`; d.className = t.pinched ? 'dot on' : 'dot'; }
+  }
 }
 async function loop() {
   let bad = 0;
@@ -165,7 +198,7 @@ async function saveClip() {
 
 $('go').onclick = () => begin(openCamera);
 $('clip').onchange = e => { const f = e.target.files[0]; if (f) openClip(URL.createObjectURL(f)); };
-$('stamp').onclick = stamp;
+$('stamp').onclick = () => stamp();
 $('undo').onclick = () => { if (panels.length) { const p = panels.pop(); gfx.free(p); next = covers.indexOf(p.cover); drawCovers(); } };
 $('clear').onclick = () => { panels.forEach(p => gfx.free(p)); panels = []; next = 0; drawCovers(); };
 $('pinch').onclick = () => { oneHand = !oneHand; $('pinch').textContent = oneHand ? 'Pinch: one hand' : 'Pinch: both hands'; };

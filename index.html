@@ -37,9 +37,10 @@ ol{padding-left:1.2em;margin:0 0 24px;font-size:17px}li{margin:8px 0}
 #speed{position:fixed;left:calc(10px + env(safe-area-inset-left));top:calc(8px + env(safe-area-inset-top));font:600 13px/1 system-ui,sans-serif;color:#f6e9dcb0;text-shadow:0 0 4px #000;pointer-events:none}
 #done{position:fixed;inset:0;background:#0b0608f2;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;padding:20px}
 #done video{max-width:100%;max-height:70vh}
-#albums{position:fixed;inset:0;background:#0b0608a6;display:grid;place-items:center;padding:16px}
-#sheet{background:#1c1012;border-radius:16px;padding:20px;width:min(560px,100%);max-height:calc(100dvh - 32px);display:flex;flex-direction:column;gap:12px}
-#sheet h2{margin:0;font:900 26px/1.1 Georgia,serif}#sheet p{margin:0;font:15px/1.4 system-ui,sans-serif}#poolmsg{color:#ffc857;min-height:1.4em}
+#albums,.over{position:fixed;inset:0;background:#0b0608a6;display:grid;place-items:center;padding:16px}
+#sheet,.sheet{background:#1c1012;border-radius:16px;padding:20px;width:min(560px,100%);max-height:calc(100dvh - 32px);display:flex;flex-direction:column;gap:12px}
+#sheet h2,.sheet h2{margin:0;font:900 26px/1.1 Georgia,serif}#sheet p,.sheet p{margin:0;font:15px/1.4 system-ui,sans-serif}#poolmsg{color:#ffc857;min-height:1.4em}
+#reporttext{margin:0;overflow:auto;min-height:0;font:13px/1.5 ui-monospace,monospace;white-space:pre-wrap;-webkit-user-select:text;user-select:text}
 #list{list-style:none;margin:0;padding:0;overflow:auto;min-height:0;display:flex;flex-direction:column;gap:6px}
 #list li{margin:0;flex:none;display:flex;align-items:center;gap:8px;background:#2a1a1b;border-radius:10px;padding:4px 6px 4px 0;font:600 16px/1.2 system-ui,sans-serif}
 #list .off .chip,#list .off .name{opacity:.45}#list .held{outline:3px solid #50ff3c;outline-offset:-3px}
@@ -64,7 +65,7 @@ ol{padding-left:1.2em;margin:0 0 24px;font-size:17px}li{margin:8px 0}
   <div id="bar">
     <div id="covers" role="group" aria-label="Next cover"></div>
     <label class="b">Add picture<input id="add" type="file" accept="image/*" multiple></label>
-    <button id="pool">Albums</button><button id="pinch">Pinch: one hand</button><button id="tune">Tune pinch</button><button id="stamp">Stamp</button><button id="undo">Undo</button><button id="clear">Clear</button><button id="flip">Flip camera</button><button id="rec">Record</button>
+    <button id="pool">Albums</button><button id="pinch">Pinch: one hand</button><button id="tune">Tune pinch</button><button id="why">Report</button><button id="stamp">Stamp</button><button id="undo">Undo</button><button id="clear">Clear</button><button id="flip">Flip camera</button><button id="rec">Record</button>
   </div>
 </section>
 <section id="albums" hidden role="dialog" aria-modal="true" aria-labelledby="poolname"><div id="sheet">
@@ -72,14 +73,15 @@ ol{padding-left:1.2em;margin:0 0 24px;font-size:17px}li{margin:8px 0}
   <ol id="list"></ol><p id="poolmsg" role="status"></p>
   <div class="row"><button id="close" class="go">Done</button><button id="reset">Reset</button></div>
 </div></section>
+<section id="report" class="over" hidden role="dialog" aria-modal="true" aria-labelledby="reportname"><div class="sheet"><h2 id="reportname">Pinch report</h2><p>Numbers only, no pictures. Send this so the pinch can be fixed for your hands.</p><pre id="reporttext"></pre><div class="row"><button id="copy" class="go">Copy</button><button id="reportclose">Close</button></div></div></section>
 <div id="dot-left" class="dot" hidden></div><div id="dot-right" class="dot" hidden></div>
 <div id="speed" aria-hidden="true"></div>
 <div id="tip" hidden role="status"></div>
 <section id="done" hidden><video id="play" controls playsinline loop></video><div class="row"><button id="save" class="go">Save video</button><button id="drop">Close</button></div><p id="saved" role="status"></p></section>
-<script src="covers.js?12"></script>
-<script src="c-newjeans.js?12"></script>
-<script src="c-saturation.js?12"></script>
-<script src="c-casestudy.js?12"></script>
-<script src="c-gemini.js?12"></script>
-<script src="app.js?12"></script>
+<script src="covers.js?13"></script>
+<script src="c-newjeans.js?13"></script>
+<script src="c-saturation.js?13"></script>
+<script src="c-casestudy.js?13"></script>
+<script src="c-gemini.js?13"></script>
+<script src="app.js?13"></script>
 </body></html>

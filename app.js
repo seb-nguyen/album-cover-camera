@@ -1,7 +1,7 @@
 // Camera, hand tracking, pinch-to-stamp, touch controls and recording.
 'use strict';
 const $ = id => document.getElementById(id);
-const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 400, FORGET = 1500, LEFT = 120, SETTLE = 250, GRACE = 600, COOLDOWN = 500, RELEASE = 150;
+const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 400, FORGET = 1500, LEFT = 120, BLINK = 700, SETTLE = 250, WAIT = 250, STALE = 300, GRACE = 600, COOLDOWN = 500, RELEASE = 150;
 const covers = [ // in the order they stamp
   { kind: 'newjeans', name: 'New Jeans', css: '#263488' }, { kind: 'saturation', name: 'Saturation II', css: '#f4f4f1;color:#0b4fa8' },
   { kind: 'casestudy', name: 'Case Study 01', css: 'linear-gradient(#5d87a8,#e6d8dc);color:#0a0a0c' }, { kind: 'never', name: 'Never Enough', css: 'linear-gradient(#1622bc 20%,#060019 60%)' },
@@ -19,7 +19,7 @@ const small = document.createElement('canvas'), smctx = small.getContext('2d', {
 const eye = document.createElement('canvas'), ectx = eye.getContext('2d', { willReadFrequently: true }); // what the hand tracker sees
 const tiny = document.createElement('canvas'), tctx = tiny.getContext('2d', { willReadFrequently: true }); tiny.width = 64; tiny.height = 48;
 let gfx, models, stream, mirrored = true, facing = 'user', running = false, oneHand = true;
-let paused = false, panels = [], next = Math.max(0, covers.findIndex(c => !c.off)), box = null, lastStamp = -1e9, locked = false, openSince = 0, recorder = null, clipBlob = null, tipTimer;
+let paused = false, panels = [], next = Math.max(0, covers.findIndex(c => !c.off)), box = null, lastStamp = -1e9, recorder = null, clipBlob = null, tipTimer;
 let tune = null, tuning = null; // this person's own pinch levels, and the samples while measuring them
 try { tune = JSON.parse(localStorage.getItem('pinch-levels-4')); } catch {}
 const tracks = { left: {}, right: {} };
@@ -51,7 +51,7 @@ let loading; // starts as soon as the page opens, so it is ready sooner after th
 const loadModels = () => loading ||= load().catch(e => { loading = null; throw e; });
 async function load() {
   try {
-    const hands = await helper('hands-worker.js?12' + location.search.replace('?', '&'), 'hand tracking (1 of 2)'), look = await helper('look-worker.js?12', 'the background cut-out (2 of 2)');
+    const hands = await helper('hands-worker.js?13' + location.search.replace('?', '&'), 'hand tracking (1 of 2)'), look = await helper('look-worker.js?13', 'the background cut-out (2 of 2)');
     say('Ready. Your camera picture stays on this device.'); return models = { hands: c => hands(c), look: (c, face) => look(c, { face }) };
   } catch (e) { console.warn('Using the older trackers:', e); stats.old = String(e?.message || e); return models = await loadOld(); }
 }
@@ -81,27 +81,32 @@ async function loadOld() {
 function readPinch(t, ratio, now, isNew) {
   t.last = t.now ?? now; t.now = now;
   const shut = tune?.shut ?? .28, open = tune?.open ?? .37; // measured: a touch reads .08 to .22, nearly touching .32 and up, open .47 and up
-  if (isNew) { t.pinched = ratio < open; t.fresh = false; t.calm = ratio; t.opening = t.closing = 0; return; }
+  if (isNew) { t.pinched = ratio < open; t.fresh = false; t.calm = t.low = ratio; t.dip = 9; t.opening = t.closing = 0; return; }
   if (t.pinched) {
     t.calm += (1 - Math.exp((t.last - now) / 77)) * (ratio - t.calm); // by time, so a slow picture reacts as fast
-    if (t.calm <= open) t.opening = 0;
+    t.low = Math.min(t.low, t.calm);
+    // Let go means clearly wider than this pinch was, so nobody has to spread their fingers between pinches.
+    if (t.calm <= Math.min(open, Math.max(shut + .02, t.low + .18))) t.opening = 0;
     else if (!t.opening) t.opening = now;
     else if (now - t.opening >= RELEASE) { t.pinched = false; t.opening = 0; }
   } else {
     // A clear touch counts at once. A borderline one needs a second look, so one blurry frame is not a pinch.
+    if (ratio < t.dip) t.dip = ratio; else if (ratio > t.dip + .12) { if (t.dip < shut + .08) note('near', t.dip); t.dip = 9; }
     if (!(ratio < shut)) t.closing = 0;
     else if (!t.closing && ratio > shut * .8) t.closing = 1;
-    else { t.pinched = true; t.closing = 0; t.fresh = true; t.closed = now; t.calm = ratio; }
+    else { t.pinched = true; t.closing = 0; t.fresh = true; t.closed = now; t.calm = t.low = ratio; t.dip = 9; t.why = ''; }
   }
 }
-// A new pinch waits a moment for the other hand, so both need not close on the same frame.
-const pinching = (t, now) => t.fresh && (t.pinched || (!oneHand && now - t.closed < GRACE));
+// A new pinch waits a moment, so the other hand may blink out or close a little later.
+const pinching = (t, now) => t.fresh && (t.pinched || now - t.closed < (oneHand ? WAIT : GRACE));
 
 function readHands(list, now, sure) {
   const W = snap.width, H = snap.height, D = (a, b) => Math.hypot((a.x - b.x) * W, (a.y - b.y) * H, (a.z - b.z) * W * .5);
   // A hand sliding out of the picture is guesswork for the tracker, and so is one it can barely tell left from right.
   const inside = (p, m) => p.x > m && p.x < 1 - m && p.y > m && p.y < 1 - m;
-  let found = (list || []).filter((l, i) => inside(l[4], .015) && inside(l[8], .015) && inside(l[5], .015) && l.filter(p => inside(p, 0)).length >= 16 && !(sure?.[i] < .7)).map(l => {
+  // A hand turned sideways to pinch is hard to tell left from right too, so one already being followed is let through.
+  const known = l => ['left', 'right'].some(s => { const t = tracks[s]; return t.seen !== undefined && now - t.seen < 300 && Math.hypot((l[4].x + l[8].x) / 2 - t.x, (l[4].y + l[8].y) / 2 - t.y) < .12; });
+  let found = (list || []).filter((l, i) => inside(l[4], .015) && inside(l[8], .015) && inside(l[5], .015) && l.filter(p => inside(p, 0)).length >= 16 && (!(sure?.[i] < .7) || known(l))).map(l => {
     // Two palm measures, so a tilted hand does not look smaller than it is.
     const palm = Math.max(D(l[0], l[9]), 1.3 * D(l[5], l[17]), 1);
     // The tracker's 3D estimate is left out on purpose: it reads .31 to .39 on shut fingers, where the picture reads .08 to .22.
@@ -127,8 +132,10 @@ function readHands(list, now, sure) {
     const t = tracks[sides[i]];
     // A hand lost mid-pinch keeps its state for a while, so the pinch still counts when it returns.
     tuning?.push(f.ratio);
-    readPinch(t, f.ratio, now, !within(t, FORGET));
-    if (!within(t, HOLD)) { t.x = f.x; t.y = f.y; t.since = now; }
+    // Back in the same place within a moment was a blink, even at the edge: carry on where it left off.
+    const blink = t.seen !== undefined && now - t.seen <= BLINK && gap(f, t) < 1.2 * f.palm;
+    readPinch(t, f.ratio, now, !blink && !within(t, FORGET));
+    if (!blink && !within(t, HOLD)) { t.x = f.x; t.y = f.y; t.since = now; }
     else { const a = Math.min(1, .3 + 4 * gap(f, t) / f.palm); t.x += a * (f.x - t.x); t.y += a * (f.y - t.y); }
     t.seen = now; t.edge = f.edge;
   });
@@ -137,30 +144,43 @@ function readHands(list, now, sure) {
 
 function update(hands, now) {
   box = null;
-  if (hands.length < 2) return;
+  const both = [tracks.left, tracks.right], drop = () => both.forEach(t => { t.fresh = false; });
+  if (tuning || paused) drop();
+  // A pinch that could not be used is dropped, and the person is told why.
+  for (const t of both) if (t.fresh && (now - t.closed > STALE || !(t.pinched || now - t.closed < (oneHand ? WAIT : GRACE)))) { t.fresh = false; note('blocked', t.why); }
+  const wait = why => both.forEach(t => { if (t.fresh) t.why = why; });
+  if (hands.length < 2) return wait('I can only see one hand');
   const c = v => Math.min(1, Math.max(0, v)), [a, b] = hands;
   const x0 = c(Math.min(a.x, b.x)), x1 = c(Math.max(a.x, b.x)), y0 = c(Math.min(a.y, b.y)), y1 = c(Math.max(a.y, b.y));
   if (x1 - x0 > MIN_BOX && y1 - y0 > MIN_BOX) box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-  if (tuning || paused) { a.fresh = b.fresh = false; return; }
-  // A hand that has only just come into view cannot stamp yet, and neither can its partner.
-  if (now - a.since < SETTLE || now - b.since < SETTLE) { a.fresh = b.fresh = false; return; }
-  // After a stamp nothing more can happen until every hand has let go, so one hold is one cover.
-  if (locked) {
-    a.fresh = b.fresh = false;
-    if (a.pinched || b.pinched) openSince = 0;
-    else if (!openSince) openSince = now;
-    else if (now - openSince >= RELEASE) locked = false;
-    return;
-  }
+  if (tuning || paused) return;
+  // Straight after a stamp, the other hand closing or a shaky hold is part of the same pinch.
+  // After that each hand counts for itself: it has to let go and close again, whatever the other one does.
+  if (now - lastStamp <= COOLDOWN) return drop();
+  if (!box) return wait('The box is too small. Move your hands further apart');
+  if (now - a.since < SETTLE || now - b.since < SETTLE) return wait('A hand had only just come into view');
   const p = pinching(a, now), q = pinching(b, now);
-  if (box && now - lastStamp > COOLDOWN && (oneHand ? p || q : p && q)) stamp(now);
+  if (oneHand ? p || q : p && q) stamp(now); else if (p || q) wait('Pinch is set to both hands');
 }
 function stamp(now = performance.now()) {
   if (!box) { tip('Hold up both hands first, so the green box shows.'); return; }
   panels.push({ cover: covers[next], rect: { ...box } });
   if (panels.length > MAX_PANELS) gfx.free(panels.shift());
   next = inPool(next + 1); drawCovers();
-  lastStamp = now; locked = true; openSince = 0; tracks.left.fresh = tracks.right.fresh = false;
+  lastStamp = now; tracks.left.fresh = tracks.right.fresh = false; note('stamp');
+}
+
+// What happened to each pinch: shown at once when one did not count, and kept as numbers for the report.
+const diary = []; let toldAt = -1e9;
+function note(what, more) {
+  const now = performance.now(); diary.push(`${(now / 1000).toFixed(1)}s ${what}${more ? ' ' + (more.toFixed ? more.toFixed(2) : more) : ''} (${Math.round(stats.hz)}/s)`); if (diary.length > 60) diary.shift();
+  if (what === 'stamp' || now - toldAt < 1500) return;
+  toldAt = now; tip(what === 'near' ? 'Almost. Touch your fingertips together.' : more + '.', 1600);
+}
+async function report() {
+  const n = w => diary.filter(d => d.includes('s ' + w)).length;
+  const text = [`Pinch report v13: ${n('stamp')} stamped, ${n('near')} almost, ${n('blocked')} blocked`, `Hands ${Math.round(stats.hz)}/s, picture ${Math.round(stats.fps)}/s, ${stats.old ? 'old tracker: ' + stats.old : stats.picked?.picked}`, `Limits ${tune ? 'tuned ' + tune.shut.toFixed(2) + '/' + tune.open.toFixed(2) : 'standard'}, ${oneHand ? 'one hand' : 'both hands'}, ${snap.width}x${snap.height}`, ...diary.slice(-25)].join('\n');
+  $('reporttext').textContent = text; $('report').hidden = false; paused = true;
 }
 
 function resize() {
@@ -370,6 +390,8 @@ $('undo').onclick = () => { if (panels.length) { const p = panels.pop(); gfx.fre
 $('clear').onclick = () => { panels.forEach(p => gfx.free(p)); panels = []; next = inPool(0); drawCovers(); };
 $('pinch').onclick = () => { oneHand = !oneHand; $('pinch').textContent = oneHand ? 'Pinch: one hand' : 'Pinch: both hands'; };
 $('tune').onclick = tunePinch;
+$('why').onclick = report; $('reportclose').onclick = () => { $('report').hidden = true; paused = false; };
+$('copy').onclick = async () => { try { await navigator.clipboard.writeText($('reporttext').textContent); $('copy').textContent = 'Copied'; } catch { $('copy').textContent = 'Take a screenshot instead'; } setTimeout(() => { $('copy').textContent = 'Copy'; }, 2500); };
 $('pool').onclick = () => showAlbums(true); $('close').onclick = () => showAlbums(false);
 $('albums').onclick = e => { if (e.target === $('albums')) showAlbums(false); };
 addEventListener('keydown', e => { if (e.key === 'Escape' && !$('albums').hidden) showAlbums(false); });

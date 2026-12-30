@@ -21,12 +21,17 @@ async function init() {
 // Dark rooms: lift the copy the tracker looks at. It never leaves this worker, so nothing on screen gets brighter.
 // Done by layering the picture over itself, which the graphics chip does; reading pixels back would be slow.
 const tiny = new OffscreenCanvas(48, 36), tg = tiny.getContext('2d', { willReadFrequently: true });
-function prepare(bmp) {
+let shots = 0;
+// Reading pixels back makes the graphics chip stop and wait, and room light changes slowly, so look only now and then.
+function meter(bmp) {
   tg.drawImage(bmp, 0, 0, 48, 36); const p = tg.getImageData(0, 0, 48, 36).data, ys = new Uint8Array(48 * 36); let sum = 0;
   for (let i = 0; i < ys.length; i++) sum += ys[i] = (p[i * 4] * 77 + p[i * 4 + 1] * 150 + p[i * 4 + 2] * 29) >> 8;
   ys.sort(); const mean = sum / ys.length, dark = mean < 105, gain = dark ? Math.min(4, 255 / Math.max(ys[Math.floor(ys.length * .985)], 60)) : 1;
   const up = Math.min(.95, mean * gain / 255), lift = dark ? Math.min(1, Math.max(0, (.43 - up) / Math.max(.01, up * (1 - up)))) : 0;
-  light ||= { gain, lift }; light.gain += .15 * (gain - light.gain); light.lift += .15 * (lift - light.lift);
+  light ||= { gain, lift }; light.gain += .5 * (gain - light.gain); light.lift += .5 * (lift - light.lift);
+}
+function prepare(bmp) {
+  if (!light || shots++ % 8 === 0) meter(bmp);
   if (light.gain < 1.08 && light.lift < .05) return bmp;
   if (!cv || cv.width !== bmp.width || cv.height !== bmp.height) { cv = new OffscreenCanvas(bmp.width, bmp.height); g = cv.getContext('2d'); }
   g.globalCompositeOperation = 'copy'; g.globalAlpha = 1; g.drawImage(bmp, 0, 0);

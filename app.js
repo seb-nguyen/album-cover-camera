@@ -1,7 +1,7 @@
 // Camera, hand tracking, pinch-to-stamp, touch controls and recording.
 'use strict';
 const $ = id => document.getElementById(id);
-const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 400, FORGET = 1500, LEFT = 120, BLINK = 700, SETTLE = 250, WAIT = 250, STALE = 300, GRACE = 600, COOLDOWN = 500, RELEASE = 150;
+const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 300, FORGET = 1500, LEFT = 120, BLINK = 700, SETTLE = 250, WAIT = 250, STALE = 300, GRACE = 600, COOLDOWN = 320, RELEASE = 150;
 const covers = [ // in the order they stamp
   { kind: 'newjeans', name: 'New Jeans', css: '#263488' }, { kind: 'saturation', name: 'Saturation II', css: '#f4f4f1;color:#0b4fa8' },
   { kind: 'casestudy', name: 'Case Study 01', css: 'linear-gradient(#5d87a8,#e6d8dc);color:#0a0a0c' }, { kind: 'never', name: 'Never Enough', css: 'linear-gradient(#1622bc 20%,#060019 60%)' },
@@ -15,8 +15,8 @@ try {
 } catch {}
 const video = document.createElement('video'); video.muted = true; video.playsInline = true;
 const snap = document.createElement('canvas'), sctx = snap.getContext('2d');
-const small = document.createElement('canvas'), smctx = small.getContext('2d', { willReadFrequently: true }); // what the cut-out and face trackers see
-const eye = document.createElement('canvas'), ectx = eye.getContext('2d', { willReadFrequently: true }); // what the hand tracker sees
+const small = document.createElement('canvas'), smctx = small.getContext('2d'); // what the cut-out and face trackers see
+const eye = document.createElement('canvas'), ectx = eye.getContext('2d'); // what the hand tracker sees. Both stay on the graphics chip: only the older trackers read them back
 const tiny = document.createElement('canvas'), tctx = tiny.getContext('2d', { willReadFrequently: true }); tiny.width = 64; tiny.height = 48;
 let gfx, models, stream, mirrored = true, facing = 'user', running = false, oneHand = true;
 let paused = false, panels = [], next = Math.max(0, covers.findIndex(c => !c.off)), box = null, lastStamp = -1e9, recorder = null, clipBlob = null, tipTimer;
@@ -51,7 +51,7 @@ let loading; // starts as soon as the page opens, so it is ready sooner after th
 const loadModels = () => loading ||= load().catch(e => { loading = null; throw e; });
 async function load() {
   try {
-    const hands = await helper('hands-worker.js?13' + location.search.replace('?', '&'), 'hand tracking (1 of 2)'), look = await helper('look-worker.js?13', 'the background cut-out (2 of 2)');
+    const hands = await helper('hands-worker.js?14' + location.search.replace('?', '&'), 'hand tracking (1 of 2)'), look = await helper('look-worker.js?14', 'the background cut-out (2 of 2)');
     say('Ready. Your camera picture stays on this device.'); return models = { hands: c => hands(c), look: (c, face) => look(c, { face }) };
   } catch (e) { console.warn('Using the older trackers:', e); stats.old = String(e?.message || e); return models = await loadOld(); }
 }
@@ -79,7 +79,7 @@ async function loadOld() {
 // Pinch state of one hand. Only a real touch counts: near is not enough. The fingers must also have been
 // clearly apart since the last pinch, so a curled hand hovering near the limit cannot set it off.
 function readPinch(t, ratio, now, isNew) {
-  t.last = t.now ?? now; t.now = now;
+  t.last = t.now ?? now; t.now = now; t.gap = isNew || !t.gap ? now - t.last : t.gap + .2 * (Math.min(200, now - t.last) - t.gap); // usual time between looks
   const shut = tune?.shut ?? .28, open = tune?.open ?? .37; // measured: a touch reads .08 to .22, nearly touching .32 and up, open .47 and up
   if (isNew) { t.pinched = ratio < open; t.fresh = false; t.calm = t.low = ratio; t.dip = 9; t.opening = t.closing = 0; return; }
   if (t.pinched) {
@@ -89,16 +89,43 @@ function readPinch(t, ratio, now, isNew) {
     if (t.calm <= Math.min(open, Math.max(shut + .02, t.low + .18))) t.opening = 0;
     else if (!t.opening) t.opening = now;
     else if (now - t.opening >= RELEASE) { t.pinched = false; t.opening = 0; }
+    // Fingers thrown wide open are let go at once: two looks agree, no need to wait for the smoothing.
+    t.wide = ratio > open + .06 ? (t.wide || 0) + 1 : 0; if (t.wide >= 2) { t.pinched = false; t.opening = t.wide = 0; }
   } else {
-    // A clear touch counts at once. A borderline one needs a second look, so one blurry frame is not a pinch.
     if (ratio < t.dip) t.dip = ratio; else if (ratio > t.dip + .12) { if (t.dip < shut + .08) note('near', t.dip); t.dip = 9; }
-    if (!(ratio < shut)) t.closing = 0;
-    else if (!t.closing && ratio > shut * .8) t.closing = 1;
+    // One stray look is not a pinch. After a clear touch the next look only has to be near it, so a quick
+    // pinch that is already letting go still counts; after a borderline one it has to be a touch as well.
+    // On a slow device a whole pinch can fit between two looks, so there a clear touch counts at once.
+    if (!t.closing && !(ratio < shut * .8 && t.gap > 65)) t.closing = ratio < shut * .8 ? 2 : ratio < shut ? 1 : 0;
+    else if (t.closing && ratio >= (t.closing === 2 ? open + .06 : shut)) t.closing = 0;
     else { t.pinched = true; t.closing = 0; t.fresh = true; t.closed = now; t.calm = t.low = ratio; t.dip = 9; t.why = ''; }
   }
 }
 // A new pinch waits a moment, so the other hand may blink out or close a little later.
 const pinching = (t, now) => t.fresh && (t.pinched || now - t.closed < (oneHand ? WAIT : GRACE));
+
+// Pinch score from many joints at once, fitted on tilted hands. Under .28 touching, .32 and up apart.
+const pinchScore=(()=>{function feat(l,W,H){
+  const d=(a,b,k)=>Math.hypot((l[a].x-l[b].x)*W,(l[a].y-l[b].y)*H,(l[a].z-l[b].z)*W*k);
+  const palm=k=>Math.max(d(0,9,k),1.3*d(5,17,k),1),A=palm(.5),B=palm(1),F=Math.max(d(5,6,1)+d(6,7,1)+d(7,8,1),1),z=(a,b)=>Math.abs(l[a].z-l[b].z)*W/A;
+  const bend=(a,b,c)=>d(a,c,1)/Math.max(d(a,b,1)+d(b,c,1),1);
+  return[d(4,8,.5)/A,d(3,7,.5)/A,d(4,8,0)/A,d(3,7,0)/A,d(4,8,1)/B,d(3,7,1)/B,d(4,7,.5)/A,d(3,8,.5)/A,d(2,6,.5)/A,d(4,8,1)/F,z(4,8),z(3,7),d(0,9,0)/A,d(5,17,0)/A,bend(5,6,7),bend(6,7,8),bend(2,3,4),d(8,5,.5)/A];
+}
+const mu=[0.401,0.522,0.377,0.494,0.421,0.547,0.379,0.568,0.657,0.545,0.187,0.248,0.857,0.664,0.924,0.933,0.941,0.602],sd=[0.255,0.164,0.259,0.178,0.248,0.15,0.183,0.23,0.123,0.297,0.178,0.187,0.183,0.127,0.079,0.064,0.059,0.195],A=[[0.28,-0.081,-0.046,0.16,0.209,-0.186,-0.09,-0.001,-0.118,0.225,0.072,-0.137,0.183,0.097,0.109,0.078,0.037,-0.079,0.462],
+[0.271,-0.064,0.237,0.242,0.602,0.248,-0.122,-0.287,-0.096,0.024,-0.166,0.067,-0.121,0.145,-0.057,-0.104,0.035,0.128,0.506],
+[-0.118,0.127,0.352,-0.131,0.228,-0.08,-0.401,0.013,-0.186,0.074,0.1,-0.028,0.068,0.134,0.056,-0.026,0.1,0.392,0.117],
+[-0.018,0.066,0.133,0.214,0.104,0.383,-0.234,0.021,0.056,-0.184,0.2,0.399,-0.34,0.114,-0.111,-0.126,-0.021,0.222,-0.429],
+[-0.257,0.06,-0.344,-0.187,0.191,-0.04,-0.144,0.185,-0.232,0.083,-0.153,0.172,0.104,0.143,0.236,-0.039,0.09,-0.1,0.393],
+[-0.206,0.102,0.049,-0.171,-0.204,-0.273,0.33,0.168,-0.264,-0.052,0.096,0.207,0.005,-0.567,-0.254,-0.205,0.149,0.164,-0.103],
+[0.075,0.158,-0.162,-0.117,0.024,0.256,0.037,0.258,-0.125,0.396,0.021,0.159,-0.051,-0.32,-0.049,-0.024,0.014,-0.184,0.317],
+[0.006,-0.261,0.192,0.013,0.32,-0.091,-0.243,-0.618,-0.433,0.002,0.217,0.003,0.023,0.037,0.217,-0.134,0.11,-0.043,0.087],
+[-0.062,0.232,-0.094,-0.217,-0.631,-0.224,0.12,0.12,0.088,-0.017,-0.461,-0.154,-0.041,0.011,-0.173,-0.045,-0.068,0.184,-0.279],
+[-0.068,0.032,0.018,0.108,-0.123,0.022,-0.03,-0.154,-0.247,-0.164,-0.045,-0.18,0.114,0.078,0.235,-0.238,-0.149,0.382,0.193],
+[-0.314,-0.16,-0.095,0.107,0.208,-0.082,0.209,0.236,0.069,-0.086,0.026,0.322,0.113,0.057,-0.013,-0.064,0.202,0.088,-0.179],
+[-0.098,0.036,-0.06,0.096,-0.498,-0.262,-0.12,0.236,0.003,-0.142,-0.158,0.221,0.011,0.174,0.215,-0.034,-0.107,-0.154,0.15],
+[0.161,0.226,-0.091,-0.121,0.243,-0.065,-0.161,-0.079,0.126,-0.345,0.213,0.052,-0.198,0.101,-0.055,0.011,-0.057,-0.08,0.362],
+[-0.239,0.199,-0.231,-0.165,-0.173,0.007,-0.096,0.113,-0.103,0.415,0.221,-0.104,0.146,-0.19,0.026,-0.108,0.171,-0.088,0.062]],B=[0.101,0.119,-0.053,-0.058,0.071,0.034,0.079,-0.044,-0.066,0.03,0.036,-0.098,0.075,-0.052,0.264];
+return (l,W,H)=>{const x=feat(l,W,H).map((v,i)=>Math.max(-4,Math.min(4,(v-mu[i])/sd[i])));let o=B[14];A.forEach((w,k)=>{let s=w[18];x.forEach((v,j)=>s+=w[j]*v);o+=B[k]*Math.tanh(s)});return Math.max(0,o*.875)}})();
 
 function readHands(list, now, sure) {
   const W = snap.width, H = snap.height, D = (a, b) => Math.hypot((a.x - b.x) * W, (a.y - b.y) * H, (a.z - b.z) * W * .5);
@@ -106,14 +133,10 @@ function readHands(list, now, sure) {
   const inside = (p, m) => p.x > m && p.x < 1 - m && p.y > m && p.y < 1 - m;
   // A hand turned sideways to pinch is hard to tell left from right too, so one already being followed is let through.
   const known = l => ['left', 'right'].some(s => { const t = tracks[s]; return t.seen !== undefined && now - t.seen < 300 && Math.hypot((l[4].x + l[8].x) / 2 - t.x, (l[4].y + l[8].y) / 2 - t.y) < .12; });
-  let found = (list || []).filter((l, i) => inside(l[4], .015) && inside(l[8], .015) && inside(l[5], .015) && l.filter(p => inside(p, 0)).length >= 16 && (!(sure?.[i] < .7) || known(l))).map(l => {
+  let found = (list || []).filter((l, i) => inside(l[4], .015) && inside(l[8], .015) && inside(l[5], -.06) && l.filter(p => inside(p, 0)).length >= (known(l) ? 10 : 16) && (!(sure?.[i] < .7) || known(l))).map(l => {
     // Two palm measures, so a tilted hand does not look smaller than it is.
     const palm = Math.max(D(l[0], l[9]), 1.3 * D(l[5], l[17]), 1);
-    // The tracker's 3D estimate is left out on purpose: it reads .31 to .39 on shut fingers, where the picture reads .08 to .22.
-    // In a real touch the joints behind the two fingertips come together as well. Fingertips alone can
-    // look shut when one passes in front of the other, so both distances count equally.
-    const tips = D(l[4], l[8]) / palm, joints = D(l[3], l[7]) / palm - .22;
-    return { x: (l[4].x + l[8].x) / 2, y: (l[4].y + l[8].y) / 2, ratio: Math.max(0, tips + joints) / 2, palm, edge: ![4, 8, 5].every(i => inside(l[i], .1)) };
+    return { x: (l[4].x + l[8].x) / 2, y: (l[4].y + l[8].y) / 2, ratio: pinchScore(l, W, H), palm, edge: ![4, 8, 5].every(i => inside(l[i], .1)) };
   }).sort((a, b) => a.x - b.x);
   const gap = (a, b) => Math.hypot((a.x - b.x) * W, (a.y - b.y) * H);
   // The same hand can be reported twice, and now and then a third one appears.
@@ -142,6 +165,7 @@ function readHands(list, now, sure) {
   return ['left', 'right'].map(s => tracks[s]).filter(t => within(t, HOLD));
 }
 
+let lastHand = null; // the one that stamped last
 function update(hands, now) {
   box = null;
   const both = [tracks.left, tracks.right], drop = () => both.forEach(t => { t.fresh = false; });
@@ -156,11 +180,12 @@ function update(hands, now) {
   if (tuning || paused) return;
   // Straight after a stamp, the other hand closing or a shaky hold is part of the same pinch.
   // After that each hand counts for itself: it has to let go and close again, whatever the other one does.
-  if (now - lastStamp <= COOLDOWN) return drop();
+  // The hand that stamped may go again as soon as it has let go.
+  if (now - lastStamp <= COOLDOWN) { both.forEach(t => { if (t !== lastHand || !oneHand) t.fresh = false; }); if (!lastHand?.fresh) return; }
   if (!box) return wait('The box is too small. Move your hands further apart');
   if (now - a.since < SETTLE || now - b.since < SETTLE) return wait('A hand had only just come into view');
   const p = pinching(a, now), q = pinching(b, now);
-  if (oneHand ? p || q : p && q) stamp(now); else if (p || q) wait('Pinch is set to both hands');
+  if (oneHand ? p || q : p && q) { lastHand = p ? a : b; stamp(now); } else if (p || q) wait('Pinch is set to both hands');
 }
 function stamp(now = performance.now()) {
   if (!box) { tip('Hold up both hands first, so the green box shows.'); return; }
@@ -179,7 +204,7 @@ function note(what, more) {
 }
 async function report() {
   const n = w => diary.filter(d => d.includes('s ' + w)).length;
-  const text = [`Pinch report v13: ${n('stamp')} stamped, ${n('near')} almost, ${n('blocked')} blocked`, `Hands ${Math.round(stats.hz)}/s, picture ${Math.round(stats.fps)}/s, ${stats.old ? 'old tracker: ' + stats.old : stats.picked?.picked}`, `Limits ${tune ? 'tuned ' + tune.shut.toFixed(2) + '/' + tune.open.toFixed(2) : 'standard'}, ${oneHand ? 'one hand' : 'both hands'}, ${snap.width}x${snap.height}`, ...diary.slice(-25)].join('\n');
+  const text = [`Pinch report v14: ${n('stamp')} stamped, ${n('near')} almost, ${n('blocked')} blocked`, `Hands ${Math.round(stats.hz)}/s, picture ${Math.round(stats.fps)}/s, ${stats.old ? 'old tracker: ' + stats.old : stats.picked?.picked}`, `Limits ${tune ? 'tuned ' + tune.shut.toFixed(2) + '/' + tune.open.toFixed(2) : 'standard'}, ${oneHand ? 'one hand' : 'both hands'}, ${snap.width}x${snap.height}`, ...diary.slice(-25)].join('\n');
   $('reporttext').textContent = text; $('report').hidden = false; paused = true;
 }
 
@@ -227,15 +252,17 @@ async function tunePinch() {
 }
 
 const capture = (ctx, c) => { ctx.setTransform(mirrored ? -1 : 1, 0, 0, 1, mirrored ? c.width : 0, 0); ctx.drawImage(video, 0, 0, c.width, c.height); ctx.setTransform(1, 0, 0, 1, 0, 0); };
-// Counts camera frames, so no frame is looked at twice and none is waited for longer than needed.
-let shot = 0, lastTime = -1;
-function watch() { if (video.requestVideoFrameCallback) { const f = () => { shot++; if (running) video.requestVideoFrameCallback(f); }; video.requestVideoFrameCallback(f); } }
+// Wakes both loops the moment the camera delivers a frame, so none is looked at twice or waited for longer than needed.
+let shot = 0, lastTime = -1, waiting = [];
+const arrived = () => { shot++; const w = waiting; waiting = []; w.forEach(f => f()); };
+function watch() { if (video.requestVideoFrameCallback) { const f = () => { arrived(); if (running) video.requestVideoFrameCallback(f); }; video.requestVideoFrameCallback(f); } }
 async function fresh(seen) {
-  for (const t0 = performance.now(); running;) {
+  while (running) {
     if (video.readyState >= 2 && video.videoWidth) {
-      if (video.requestVideoFrameCallback ? shot !== seen || performance.now() - t0 > 100 : video.currentTime !== lastTime) { lastTime = video.currentTime; return shot; }
+      if (video.requestVideoFrameCallback) { if (shot === seen) await new Promise(r => { waiting.push(r); setTimeout(r, 100); }); return shot; }
+      if (video.currentTime !== lastTime) { lastTime = video.currentTime; return ++shot; }
     }
-    await new Promise(r => setTimeout(r, 2));
+    await new Promise(r => setTimeout(r, 4));
   }
   return seen;
 }
@@ -290,7 +317,7 @@ function clockSpeed() {
 
 async function openCamera() {
   stream?.getTracks().forEach(t => t.stop());
-  stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+  stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: +new URLSearchParams(location.search).get('fps') || 30 } } }); // ?fps=60 tries a shorter exposure
   mirrored = facing === 'user'; video.srcObject = stream; await video.play();
 }
 async function begin(open) {

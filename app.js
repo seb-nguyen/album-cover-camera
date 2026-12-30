@@ -2,9 +2,10 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 500, FORGET = 1500, GRACE = 600, COOLDOWN = 500, RELEASE = 150;
-const covers = [
-  { kind: 'silk', name: 'Silk Sonic', css: '#c48c59;color:#593630' }, { kind: 'gemini', name: 'Gemini Rights', css: '#0262ba' },
-  { kind: 'never', name: 'Never Enough', css: 'linear-gradient(#1622bc 20%,#060019 60%)' }, { kind: 'red', name: 'Red', css: '#ed3d35' }];
+const covers = [ // in the order they stamp
+  { kind: 'newjeans', name: 'New Jeans', css: '#263488' }, { kind: 'saturation', name: 'Saturation II', css: '#f4f4f1;color:#0b4fa8' },
+  { kind: 'casestudy', name: 'Case Study 01', css: 'linear-gradient(#5d87a8,#e6d8dc);color:#0a0a0c' }, { kind: 'never', name: 'Never Enough', css: 'linear-gradient(#1622bc 20%,#060019 60%)' },
+  { kind: 'gemini', name: 'Gemini Rights', css: '#0262ba' }, { kind: 'silk', name: 'Silk Sonic', css: '#c48c59;color:#593630' }];
 const video = document.createElement('video'); video.muted = true; video.playsInline = true;
 const snap = document.createElement('canvas'), sctx = snap.getContext('2d');
 const small = document.createElement('canvas'), smctx = small.getContext('2d', { willReadFrequently: true });
@@ -208,7 +209,7 @@ async function begin(open) {
   $('go').disabled = true;
   try {
     await open();
-    gfx ||= new Renderer($('view'), Object.fromEntries(await Promise.all(['silk', 'top', 'shift'].map(async n => [n, await loadImage(n + '.png')]))));
+    gfx ||= new Renderer($('view'), Object.fromEntries(await Promise.all(IMAGES.map(async n => [n, await loadImage(n + '.png')]))));
     await loadModels();
     $('start').hidden = true; $('stage').hidden = false; drawCovers(); running = true; loop();
     tip('Hold up both hands, one high and one low, then pinch.', 6000);

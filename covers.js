@@ -44,13 +44,14 @@ const SHADERS = {
     g+=max(b-.59,0.)*.32+.024;
     vec3 c=mix(back(q.y),body(min(g,1.)),M());
     o=vec4(c+(H(floor(q*size)+fract(time)*91.)*.05),1); }`,
-  red: ramp('ink', [[0, [28, 6, 10]], [70, [72, 15, 24]], [150, [158, 38, 36]], [255, [226, 58, 52]]]) + `
-    void main(){ vec3 bg=vec3(237,61,53)/255.+(H(q*size)-.5)*.025; vec3 c=mix(bg,ink(Y(uv)),M());
-    vec4 a=texture(art,q); o=vec4(mix(c,a.rgb,a.a),1); }`,
   image: `void main(){ float r=size.x/size.y/artAspect; vec2 a=(q-.5)*(r>1.?vec2(1.,1./r):vec2(r,1.))+.5;
     float g=clamp(Y(uv)*gain,0.,1.); vec3 c=texture(pal,vec2(g*.996+.002,.5)).rgb;
     float m=M(); vec3 b=texture(art,a).rgb*(1.-.35*smoothstep(0.,.5,m)); o=vec4(mix(b,c,m),1); }`,
 };
+
+// Artwork printed over a cover: ART[kind](g, w, h, images) paints a canvas the size of the panel.
+// Each c-*.js file adds its own SHADERS[kind], ART[kind] and, if it needs any, IMAGES names.
+const ART = {}, IMAGES = ['silk', 'top'];
 
 // Gemini Rights mask, traced from the reference: x in half face widths, y (up) in face heights.
 const PTS = {
@@ -145,7 +146,7 @@ class Renderer {
     if (panel.art && panel.artW === w && panel.artH === h) return panel.art;
     const kind = panel.cover.kind;
     if (kind === 'image') { panel.artW = w; panel.artH = h; return panel.art = panel.cover.tex ||= this.texture(panel.cover.img); }
-    if (kind !== 'silk' && kind !== 'red') return this.blank;
+    if (kind !== 'silk' && !ART[kind]) return this.blank;
     const c = document.createElement('canvas'), g = c.getContext('2d'), I = this.images; c.width = w; c.height = h;
     if (kind === 'silk') {
       const s = Math.min(w * .77, h), e = Math.max(1, s * .005), k = Math.min(w / 1200, h / 920);
@@ -159,11 +160,7 @@ class Renderer {
       const cut = 460, dw = 1200 * k;
       g.drawImage(I.silk, 0, 0, 1200, cut, (w - dw) / 2, h * .202 - 186 * k, dw, cut * k);
       g.drawImage(I.silk, 0, cut, 1200, 460, (w - dw) / 2, h - cut * k, dw, 460 * k);
-    } else {
-      const sw = w * .21, sh = sw * I.shift.height / I.shift.width; g.drawImage(I.shift, w * .11, h * .4 - sh / 2, sw, sh);
-      g.strokeStyle = '#f5f0f0'; g.lineWidth = Math.max(1, h / 260);
-      for (let i = 0; i < 5; i++) { const y = h * (.035 + i * .028), x = w * .972; g.beginPath(); g.moveTo(x - w * (.014 + i % 2 * .006), y); g.lineTo(x, y + i % 3 - 1); g.lineTo(x - w * .008, y + h * .015); g.stroke(); }
-    }
+    } else ART[kind](g, w, h, I);
     if (panel.art) this.gl.deleteTexture(panel.art);
     panel.artW = w; panel.artH = h; return panel.art = this.texture(c);
   }

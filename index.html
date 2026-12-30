@@ -36,6 +36,15 @@ ol{padding-left:1.2em;margin:0 0 24px;font-size:17px}li{margin:8px 0}
 .dot{position:fixed;left:-13px;top:-13px;width:26px;height:26px;border-radius:50%;border:3px solid #50ff3c;pointer-events:none}.dot.on{background:#50ff3c}
 #done{position:fixed;inset:0;background:#0b0608f2;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;padding:20px}
 #done video{max-width:100%;max-height:70vh}
+#albums{position:fixed;inset:0;background:#0b0608a6;display:grid;place-items:center;padding:16px}
+#sheet{background:#1c1012;border-radius:16px;padding:20px;width:min(560px,100%);max-height:calc(100dvh - 32px);display:flex;flex-direction:column;gap:12px}
+#sheet h2{margin:0;font:900 26px/1.1 Georgia,serif}#sheet p{margin:0;font:15px/1.4 system-ui,sans-serif}#poolmsg{color:#ffc857;min-height:1.4em}
+#list{list-style:none;margin:0;padding:0;overflow:auto;min-height:0;display:flex;flex-direction:column;gap:6px}
+#list li{margin:0;flex:none;display:flex;align-items:center;gap:8px;background:#2a1a1b;border-radius:10px;padding:4px 6px 4px 0;font:600 16px/1.2 system-ui,sans-serif}
+#list .off .chip,#list .off .name{opacity:.45}#list .held{outline:3px solid #50ff3c;outline-offset:-3px}
+.grip{width:48px;height:48px;display:grid;place-items:center;font-size:26px;cursor:grab;touch-action:none;flex:none}
+.num{width:18px;text-align:right;flex:none;font-variant-numeric:tabular-nums}.chip{width:36px;height:36px;border-radius:6px;flex:none}.name{flex:1;overflow-wrap:anywhere}
+#list button{padding:0;width:48px;flex:none;background:#3a2627}#list button:disabled{opacity:.3}#list .switch{width:60px}#list .switch[aria-pressed=true]{background:#50ff3c;color:#14200f}
 @media(max-width:700px){#start{grid-template-columns:minmax(0,1fr);grid-template-rows:34vh auto}}
 </style></head><body>
 <main id="start">
@@ -54,16 +63,21 @@ ol{padding-left:1.2em;margin:0 0 24px;font-size:17px}li{margin:8px 0}
   <div id="bar">
     <div id="covers" role="group" aria-label="Next cover"></div>
     <label class="b">Add picture<input id="add" type="file" accept="image/*" multiple></label>
-    <button id="pinch">Pinch: one hand</button><button id="tune">Tune pinch</button><button id="stamp">Stamp</button><button id="undo">Undo</button><button id="clear">Clear</button><button id="flip">Flip camera</button><button id="rec">Record</button>
+    <button id="pool">Albums</button><button id="pinch">Pinch: one hand</button><button id="tune">Tune pinch</button><button id="stamp">Stamp</button><button id="undo">Undo</button><button id="clear">Clear</button><button id="flip">Flip camera</button><button id="rec">Record</button>
   </div>
 </section>
+<section id="albums" hidden role="dialog" aria-modal="true" aria-labelledby="poolname"><div id="sheet">
+  <h2 id="poolname">Albums</h2><p>Drag to set the order. Turn off the ones you don't want.</p>
+  <ol id="list"></ol><p id="poolmsg" role="status"></p>
+  <div class="row"><button id="close" class="go">Done</button><button id="reset">Reset</button></div>
+</div></section>
 <div id="dot-left" class="dot" hidden></div><div id="dot-right" class="dot" hidden></div>
 <div id="tip" hidden role="status"></div>
 <section id="done" hidden><video id="play" controls playsinline loop></video><div class="row"><button id="save" class="go">Save video</button><button id="drop">Close</button></div><p id="saved" role="status"></p></section>
-<script src="covers.js?10"></script>
-<script src="c-newjeans.js?10"></script>
-<script src="c-saturation.js?10"></script>
-<script src="c-casestudy.js?10"></script>
-<script src="c-gemini.js?10"></script>
-<script src="app.js?10"></script>
+<script src="covers.js?11"></script>
+<script src="c-newjeans.js?11"></script>
+<script src="c-saturation.js?11"></script>
+<script src="c-casestudy.js?11"></script>
+<script src="c-gemini.js?11"></script>
+<script src="app.js?11"></script>
 </body></html>

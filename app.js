@@ -6,12 +6,19 @@ const covers = [ // in the order they stamp
   { kind: 'newjeans', name: 'New Jeans', css: '#263488' }, { kind: 'saturation', name: 'Saturation II', css: '#f4f4f1;color:#0b4fa8' },
   { kind: 'casestudy', name: 'Case Study 01', css: 'linear-gradient(#5d87a8,#e6d8dc);color:#0a0a0c' }, { kind: 'never', name: 'Never Enough', css: 'linear-gradient(#1622bc 20%,#060019 60%)' },
   { kind: 'gemini', name: 'Gemini Rights', css: '#0262ba' }, { kind: 'silk', name: 'Silk Sonic', css: '#c48c59;color:#593630' }];
+// Which covers are in the pool, and their order, as this person last left them.
+const POOL = 'album-pool', standard = covers.map(c => c.kind);
+try {
+  const kept = JSON.parse(localStorage.getItem(POOL)) || [], at = c => { const i = kept.findIndex(k => k.kind === c.kind); return i < 0 ? 99 : i; };
+  covers.sort((a, b) => at(a) - at(b)); covers.forEach(c => { c.off = !!kept.find(k => k.kind === c.kind)?.off; });
+  if (covers.every(c => c.off)) covers.forEach(c => { c.off = false; });
+} catch {}
 const video = document.createElement('video'); video.muted = true; video.playsInline = true;
 const snap = document.createElement('canvas'), sctx = snap.getContext('2d');
 const small = document.createElement('canvas'), smctx = small.getContext('2d', { willReadFrequently: true });
 const tiny = document.createElement('canvas'), tctx = tiny.getContext('2d', { willReadFrequently: true }); tiny.width = 64; tiny.height = 48;
 let gfx, models, stream, mirrored = true, facing = 'user', running = false, oneHand = true;
-let panels = [], next = 0, box = null, lastStamp = -1e9, locked = false, openSince = 0, recorder = null, clipBlob = null, tipTimer;
+let paused = false, panels = [], next = Math.max(0, covers.findIndex(c => !c.off)), box = null, lastStamp = -1e9, locked = false, openSince = 0, recorder = null, clipBlob = null, tipTimer;
 let tune = null, tuning = null; // this person's own pinch levels, and the samples while measuring them
 try { tune = JSON.parse(localStorage.getItem('pinch-levels-3')); } catch {}
 const tracks = { left: {}, right: {} };
@@ -106,7 +113,7 @@ function update(hands, now) {
   const c = v => Math.min(1, Math.max(0, v)), [a, b] = hands;
   const x0 = c(Math.min(a.x, b.x)), x1 = c(Math.max(a.x, b.x)), y0 = c(Math.min(a.y, b.y)), y1 = c(Math.max(a.y, b.y));
   if (x1 - x0 > MIN_BOX && y1 - y0 > MIN_BOX) box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-  if (tuning) { a.fresh = b.fresh = false; return; }
+  if (tuning || paused) { a.fresh = b.fresh = false; return; }
   // A hand that has only just come into view cannot stamp yet, and neither can its partner.
   if (now - a.since < SETTLE || now - b.since < SETTLE) { a.fresh = b.fresh = false; return; }
   // After a stamp nothing more can happen until every hand has let go, so one hold is one cover.
@@ -124,7 +131,7 @@ function stamp(now = performance.now()) {
   if (!box) { tip('Hold up both hands first, so the green box shows.'); return; }
   panels.push({ cover: covers[next], rect: { ...box } });
   if (panels.length > MAX_PANELS) gfx.free(panels.shift());
-  next = (next + 1) % covers.length; drawCovers();
+  next = inPool(next + 1); drawCovers();
   lastStamp = now; locked = true; openSince = 0; tracks.left.fresh = tracks.right.fresh = false;
 }
 
@@ -227,12 +234,51 @@ async function begin(open) {
 }
 function openClip(url) { return begin(async () => { mirrored = false; $('flip').hidden = true; video.srcObject = null; video.src = url; video.loop = true; await video.play(); }); }
 
+// The first cover in the pool from here on, wrapping round. At least one is always in it.
+function inPool(i) { for (let k = 0; k < covers.length; k++) { const j = (i + k) % covers.length; if (!covers[j].off) return j; } return 0; }
+const paint = (el, c) => { el.style.cssText = 'background:' + (c.css || '#333'); if (c.thumb) el.style.background = `url(${c.thumb}) center/cover`; };
+function keepPool() { try { localStorage.setItem(POOL, JSON.stringify(covers.filter(c => !c.thumb).map(c => ({ kind: c.kind, off: !!c.off })))); } catch {} }
+// Change the list, then carry on from the same cover if it is still in the pool.
+function changePool(change) { const was = covers[next]; change(); next = inPool(Math.max(0, covers.indexOf(was))); keepPool(); drawCovers(); drawAlbums(); }
+function move(c, to) { if (to < 0 || to >= covers.length) return; changePool(() => { covers.splice(covers.indexOf(c), 1); covers.splice(to, 0, c); }); }
+function drawAlbums() {
+  let n = 0;
+  $('list').replaceChildren(...covers.map((c, i) => {
+    const li = document.createElement('li'), add = (tag, cls, text, label) => { const e = document.createElement(tag); e.className = cls; e.textContent = text; if (label) e.setAttribute('aria-label', label); li.append(e); return e; };
+    li.className = c.off ? 'off' : ''; li.cover = c;
+    add('span', 'grip', '\u2261').onpointerdown = e => drag(e, c);
+    add('span', 'num', c.off ? '' : ++n); paint(add('span', 'chip', ''), c); add('span', 'name', c.name);
+    const up = add('button', 'arrow', '\u2191', `Move ${c.name} up`), down = add('button', 'arrow', '\u2193', `Move ${c.name} down`);
+    up.disabled = !i; down.disabled = i === covers.length - 1; up.onclick = () => move(c, i - 1); down.onclick = () => move(c, i + 1);
+    const on = add('button', 'switch', c.off ? 'Off' : 'On', `${c.name} in the pool`); on.setAttribute('aria-pressed', !c.off);
+    on.onclick = () => { if (!c.off && covers.filter(x => !x.off).length < 2) { $('poolmsg').textContent = 'Keep at least one album on.'; return; } $('poolmsg').textContent = ''; changePool(() => { c.off = !c.off; }); };
+    return li;
+  }));
+}
+// Drag a row by its handle. The other rows move around the held one, which never leaves the page:
+// Safari can lose track of a finger whose element is taken out.
+function drag(e, c) {
+  e.preventDefault(); const li = [...$('list').children].find(r => r.cover === c), mid = r => { const b = r.getBoundingClientRect(); return (b.top + b.bottom) / 2; }; li.classList.add('held');
+  const go = m => {
+    m.preventDefault(); let r;
+    while ((r = li.previousElementSibling) && m.clientY <= mid(r) + 1) li.after(r);
+    while ((r = li.nextElementSibling) && m.clientY >= mid(r) - 1) li.before(r);
+  };
+  const end = () => {
+    removeEventListener('pointermove', go); removeEventListener('pointerup', end); removeEventListener('pointercancel', end);
+    const order = [...$('list').children].map(r => r.cover); changePool(() => { covers.splice(0, covers.length, ...order); });
+  };
+  addEventListener('pointermove', go, { passive: false }); addEventListener('pointerup', end); addEventListener('pointercancel', end);
+}
+function showAlbums(on) { paused = on; $('albums').hidden = !on; $('poolmsg').textContent = ''; if (on) { drawAlbums(); $('close').focus(); } else $('pool').focus(); }
+
 function drawCovers() {
   $('covers').replaceChildren(...covers.map((c, i) => {
+    if (c.off) return null;
     const b = document.createElement('button'); b.textContent = c.name; b.setAttribute('aria-pressed', i === next);
     b.style.cssText = 'background:' + (c.css || '#333'); if (c.thumb) { b.style.background = `url(${c.thumb}) center/cover`; b.style.textShadow = '0 0 4px #000,0 0 4px #000'; }
     b.onclick = () => { next = i; drawCovers(); }; return b;
-  }));
+  }).filter(Boolean));
 }
 
 function startRecording() {
@@ -265,10 +311,14 @@ async function saveClip() {
 $('go').onclick = () => begin(openCamera);
 $('clip').onchange = e => { const f = e.target.files[0]; if (f) openClip(URL.createObjectURL(f)); };
 $('stamp').onclick = () => stamp();
-$('undo').onclick = () => { if (panels.length) { const p = panels.pop(); gfx.free(p); next = covers.indexOf(p.cover); drawCovers(); } };
-$('clear').onclick = () => { panels.forEach(p => gfx.free(p)); panels = []; next = 0; drawCovers(); };
+$('undo').onclick = () => { if (panels.length) { const p = panels.pop(); gfx.free(p); next = inPool(Math.max(0, covers.indexOf(p.cover))); drawCovers(); } };
+$('clear').onclick = () => { panels.forEach(p => gfx.free(p)); panels = []; next = inPool(0); drawCovers(); };
 $('pinch').onclick = () => { oneHand = !oneHand; $('pinch').textContent = oneHand ? 'Pinch: one hand' : 'Pinch: both hands'; };
 $('tune').onclick = tunePinch;
+$('pool').onclick = () => showAlbums(true); $('close').onclick = () => showAlbums(false);
+$('albums').onclick = e => { if (e.target === $('albums')) showAlbums(false); };
+addEventListener('keydown', e => { if (e.key === 'Escape' && !$('albums').hidden) showAlbums(false); });
+$('reset').onclick = () => { $('poolmsg').textContent = ''; changePool(() => { const at = c => { const i = c.thumb ? -1 : standard.indexOf(c.kind); return i < 0 ? 99 : i; }; covers.sort((a, b) => at(a) - at(b)); covers.forEach(c => { c.off = false; }); }); };
 $('flip').onclick = async () => { facing = facing === 'user' ? 'environment' : 'user'; try { await openCamera(); } catch (e) { facing = facing === 'user' ? 'environment' : 'user'; tip('That camera is not available.'); openCamera().catch(() => {}); } };
 $('rec').onclick = () => recorder ? stopRecording() : startRecording();
 $('save').onclick = saveClip;

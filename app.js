@@ -1,7 +1,7 @@
 // Camera, hand tracking, pinch-to-stamp, touch controls and recording.
 'use strict';
 const $ = id => document.getElementById(id);
-const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 1200, FORGET = 1500, GRACE = 600, COOLDOWN = 500, RELEASE = 150;
+const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 600, FORGET = 1500, LEFT = 120, SETTLE = 250, GRACE = 600, COOLDOWN = 500, RELEASE = 150;
 const covers = [ // in the order they stamp
   { kind: 'newjeans', name: 'New Jeans', css: '#263488' }, { kind: 'saturation', name: 'Saturation II', css: '#f4f4f1;color:#0b4fa8' },
   { kind: 'casestudy', name: 'Case Study 01', css: 'linear-gradient(#5d87a8,#e6d8dc);color:#0a0a0c' }, { kind: 'never', name: 'Never Enough', css: 'linear-gradient(#1622bc 20%,#060019 60%)' },
@@ -35,7 +35,7 @@ async function loadModels() {
     await s.initialize();
     m[key] = async image => { results[key] = null; await s.send({ image }); return results[key]; };
   };
-  await add('h', 'hands.js', 'Hands', { maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: .4, minTrackingConfidence: .25 }, 'hand tracking (1 of 3)');
+  await add('h', 'hands.js', 'Hands', { maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: .5, minTrackingConfidence: .5 }, 'hand tracking (1 of 3)');
   await add('s', 'selfie_segmentation.js', 'SelfieSegmentation', { modelSelection: 1 }, 'the background cut-out (2 of 3)');
   await add('f', 'face_mesh.js', 'FaceMesh', { maxNumFaces: 1, refineLandmarks: false, minDetectionConfidence: .5, minTrackingConfidence: .5 }, 'face tracking (3 of 3)');
   return models = m;
@@ -62,22 +62,27 @@ function readPinch(t, ratio, now, isNew) {
 // A new pinch waits a moment for the other hand, so both need not close on the same frame.
 const pinching = (t, now) => t.fresh && (t.pinched || (!oneHand && now - t.closed < GRACE));
 
-function readHands(list, now) {
+function readHands(list, now, sure) {
   const W = snap.width, H = snap.height, D = (a, b) => Math.hypot((a.x - b.x) * W, (a.y - b.y) * H, (a.z - b.z) * W * .5);
-  let found = (list || []).map(l => {
+  // A hand sliding out of the picture is guesswork for the tracker, and so is one it can barely tell left from right.
+  const inside = (p, m) => p.x > m && p.x < 1 - m && p.y > m && p.y < 1 - m;
+  let found = (list || []).filter((l, i) => inside(l[4], .015) && inside(l[8], .015) && inside(l[5], .015) && l.filter(p => inside(p, 0)).length >= 16 && !(sure?.[i]?.score < .7)).map(l => {
     // Two palm measures, so a tilted hand does not look smaller than it is.
     const palm = Math.max(D(l[0], l[9]), 1.3 * D(l[5], l[17]), 1);
     // The tracker's 3D estimate is left out on purpose: it reads .31 to .39 on shut fingers, where the picture reads .08 to .22.
     // In a real touch the joints behind the two fingertips come together as well. Fingertips alone can
     // look shut when one passes in front of the other, so both distances count equally.
     const tips = D(l[4], l[8]) / palm, joints = D(l[3], l[7]) / palm - .22;
-    return { x: (l[4].x + l[8].x) / 2, y: (l[4].y + l[8].y) / 2, ratio: Math.max(0, tips + joints) / 2, palm };
+    return { x: (l[4].x + l[8].x) / 2, y: (l[4].y + l[8].y) / 2, ratio: Math.max(0, tips + joints) / 2, palm, edge: ![4, 8, 5].every(i => inside(l[i], .1)) };
   }).sort((a, b) => a.x - b.x);
   const gap = (a, b) => Math.hypot((a.x - b.x) * W, (a.y - b.y) * H);
   // The same hand can be reported twice, and now and then a third one appears.
   found = found.filter((f, i) => !found.slice(0, i).some(o => gap(o, f) < .3 * o.palm));
   if (found.length > 2) found = [found[0], found[found.length - 1]];
-  const within = (t, ms) => t.seen !== undefined && now - t.seen <= ms;
+  // Your two hands are about the same size. A tiny or giant second one is not a hand.
+  if (found.length === 2) { const [a, b] = found; if (Math.max(a.palm, b.palm) > 2.6 * Math.min(a.palm, b.palm)) found = [a.palm > b.palm ? a : b]; }
+  // Lost near the edge means the hand left, so it is dropped at once. Lost mid-picture is only the tracker blinking.
+  const within = (t, ms) => t.seen !== undefined && now - t.seen <= (t.edge ? LEFT : ms);
   let sides = ['left', 'right'];
   if (found.length === 1) {
     const near = sides.filter(s => within(tracks[s], FORGET)).sort((a, b) => gap(found[0], tracks[a]) - gap(found[0], tracks[b]))[0];
@@ -88,9 +93,9 @@ function readHands(list, now) {
     // A hand lost mid-pinch keeps its state for a while, so the pinch still counts when it returns.
     tuning?.push(f.ratio);
     readPinch(t, f.ratio, now, !within(t, FORGET));
-    if (!within(t, HOLD)) { t.x = f.x; t.y = f.y; }
+    if (!within(t, HOLD)) { t.x = f.x; t.y = f.y; t.since = now; }
     else { const a = Math.min(1, .3 + 4 * gap(f, t) / f.palm); t.x += a * (f.x - t.x); t.y += a * (f.y - t.y); }
-    t.seen = now;
+    t.seen = now; t.edge = f.edge;
   });
   return ['left', 'right'].map(s => tracks[s]).filter(t => within(t, HOLD));
 }
@@ -102,6 +107,8 @@ function update(hands, now) {
   const x0 = c(Math.min(a.x, b.x)), x1 = c(Math.max(a.x, b.x)), y0 = c(Math.min(a.y, b.y)), y1 = c(Math.max(a.y, b.y));
   if (x1 - x0 > MIN_BOX && y1 - y0 > MIN_BOX) box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   if (tuning) { a.fresh = b.fresh = false; return; }
+  // A hand that has only just come into view cannot stamp yet, and neither can its partner.
+  if (now - a.since < SETTLE || now - b.since < SETTLE) { a.fresh = b.fresh = false; return; }
   // After a stamp nothing more can happen until every hand has let go, so one hold is one cover.
   if (locked) {
     a.fresh = b.fresh = false;
@@ -169,7 +176,7 @@ async function step() {
   const t0 = performance.now(); resize();
   sctx.setTransform(mirrored ? -1 : 1, 0, 0, 1, mirrored ? snap.width : 0, 0); sctx.drawImage(video, 0, 0, snap.width, snap.height);
   smctx.drawImage(snap, 0, 0, small.width, small.height); tctx.drawImage(small, 0, 0, 64, 48); brighten();
-  const seen = await models.h(small); update(readHands(seen?.multiHandLandmarks, t0), t0); showDots();
+  const seen = await models.h(small); update(readHands(seen?.multiHandLandmarks, t0, seen?.multiHandedness), t0); showDots();
   const used = panels.map(p => p.cover); if (box) used.push(covers[next]);
   let face = null;
   // Hands are read on every frame. When the device is slow, the cut-out and the face take turns instead.
@@ -186,7 +193,7 @@ async function step() {
 function showDots() {
   const v = $('view').getBoundingClientRect(), k = Math.min(v.width / snap.width, v.height / snap.height), w = snap.width * k, h = snap.height * k;
   for (const s of ['left', 'right']) {
-    const t = tracks[s], d = $('dot-' + s), on = t.seen !== undefined && performance.now() - t.seen < HOLD; d.hidden = !on;
+    const t = tracks[s], d = $('dot-' + s), on = t.seen !== undefined && performance.now() - t.seen < (t.edge ? LEFT : HOLD); d.hidden = !on;
     if (on) { d.style.transform = `translate(${v.left + (v.width - w) / 2 + t.x * w}px,${v.top + (v.height - h) / 2 + t.y * h}px)`; d.className = t.pinched ? 'dot on' : 'dot'; }
   }
 }

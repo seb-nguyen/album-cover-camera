@@ -1,7 +1,7 @@
 // Camera, hand tracking, pinch-to-stamp, touch controls and recording.
 'use strict';
 const $ = id => document.getElementById(id);
-const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 900, FORGET = 1500, GRACE = 600, COOLDOWN = 500, RELEASE = 150;
+const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 1200, FORGET = 1500, GRACE = 600, COOLDOWN = 500, RELEASE = 150;
 const covers = [ // in the order they stamp
   { kind: 'newjeans', name: 'New Jeans', css: '#263488' }, { kind: 'saturation', name: 'Saturation II', css: '#f4f4f1;color:#0b4fa8' },
   { kind: 'casestudy', name: 'Case Study 01', css: 'linear-gradient(#5d87a8,#e6d8dc);color:#0a0a0c' }, { kind: 'never', name: 'Never Enough', css: 'linear-gradient(#1622bc 20%,#060019 60%)' },
@@ -13,7 +13,7 @@ const tiny = document.createElement('canvas'), tctx = tiny.getContext('2d', { wi
 let gfx, models, stream, mirrored = true, facing = 'user', running = false, oneHand = true;
 let panels = [], next = 0, box = null, lastStamp = -1e9, locked = false, openSince = 0, recorder = null, clipBlob = null, tipTimer;
 let tune = null, tuning = null; // this person's own pinch levels, and the samples while measuring them
-try { tune = JSON.parse(localStorage.getItem('pinch-levels')); } catch {}
+try { tune = JSON.parse(localStorage.getItem('pinch-levels-2')); } catch {}
 const tracks = { left: {}, right: {} };
 const stats = { ms: 0, frames: 0, lite: false };
 const light = { lo: 0, hi: 255, gamma: 1, lut: new Uint8ClampedArray(256) };
@@ -56,21 +56,20 @@ function readPinch(t, ratio, now, isNew) {
   } else {
     // One blurry frame is not a pinch: it needs a second look, unless the fingers are clearly shut.
     if (!(ratio < shut)) t.closing = 0;
-    else if (!t.closing && ratio > shut * .7) t.closing = 1;
+    else if (!t.closing && ratio > shut * .85) t.closing = 1;
     else { t.pinched = true; t.closing = 0; t.fresh = true; t.closed = now; t.calm = ratio; }
   }
 }
 // A new pinch waits a moment for the other hand, so both need not close on the same frame.
 const pinching = (t, now) => t.fresh && (t.pinched || now - t.closed < GRACE);
 
-function readHands(list, world, now) {
+function readHands(list, now) {
   const W = snap.width, H = snap.height, D = (a, b) => Math.hypot((a.x - b.x) * W, (a.y - b.y) * H, (a.z - b.z) * W * .5);
-  let found = (list || []).map((l, i) => {
+  let found = (list || []).map(l => {
     // Two palm measures, so a tilted hand does not look smaller than it is.
     const palm = Math.max(D(l[0], l[9]), 1.3 * D(l[5], l[17]), 1);
-    // The tracker also estimates the hand in 3D, which holds up when the hand is turned away.
-    const flat = D(l[4], l[8]) / palm, w = world?.[i], E = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
-    return { x: (l[4].x + l[8].x) / 2, y: (l[4].y + l[8].y) / 2, ratio: w ? (flat + E(w[4], w[8]) / Math.max(E(w[0], w[9]), 1.3 * E(w[5], w[17]), 1e-4)) / 2 : flat, palm };
+    // The tracker's 3D estimate is left out on purpose: it reads .31 to .39 on shut fingers, where the picture reads .08 to .22.
+    return { x: (l[4].x + l[8].x) / 2, y: (l[4].y + l[8].y) / 2, ratio: D(l[4], l[8]) / palm, palm };
   }).sort((a, b) => a.x - b.x);
   const gap = (a, b) => Math.hypot((a.x - b.x) * W, (a.y - b.y) * H);
   // The same hand can be reported twice, and now and then a third one appears.
@@ -156,7 +155,7 @@ async function tunePinch() {
     const lo = p[Math.floor(p.length * .8)], hi = o[Math.floor(o.length * .2)];
     if (hi - lo < .12) return tip('Open and pinched looked too alike. Open your fingers wider and try again.', 5000);
     tune = { shut: lo + (hi - lo) * .3, open: lo + (hi - lo) * .6 };
-    try { localStorage.setItem('pinch-levels', JSON.stringify(tune)); } catch {}
+    try { localStorage.setItem('pinch-levels-2', JSON.stringify(tune)); } catch {}
     tip('Done. Pinching is now set to your hand.', 4000);
   } finally { tuning = null; }
 }
@@ -167,7 +166,7 @@ async function step() {
   const t0 = performance.now(); resize();
   sctx.setTransform(mirrored ? -1 : 1, 0, 0, 1, mirrored ? snap.width : 0, 0); sctx.drawImage(video, 0, 0, snap.width, snap.height);
   smctx.drawImage(snap, 0, 0, small.width, small.height); tctx.drawImage(small, 0, 0, 64, 48); brighten();
-  const seen = await models.h(small); update(readHands(seen?.multiHandLandmarks, seen?.multiHandWorldLandmarks, t0), t0); showDots();
+  const seen = await models.h(small); update(readHands(seen?.multiHandLandmarks, t0), t0); showDots();
   const used = panels.map(p => p.cover); if (box) used.push(covers[next]);
   let face = null;
   if (used.length) { const r = await models.s(small); if (r) gfx.upload(gfx.mask, r.segmentationMask); }

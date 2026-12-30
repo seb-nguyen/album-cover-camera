@@ -6,7 +6,7 @@ void main(){ q=p; uv=rect.xy+p*rect.zw; gl_Position=vec4(uv.x*2.-1.,1.-uv.y*2.,0
 // uv: place in the whole picture. q: place in the panel. Both have y pointing down.
 const HEAD = `#version 300 es
 precision highp float; in vec2 uv; in vec2 q; out vec4 o;
-uniform sampler2D cam, mask, art, shape, pal; uniform vec2 size, full; uniform float gain, thr, time, tone, hasMask, artAspect; uniform vec3 wb; uniform vec4 head;
+uniform sampler2D cam, mask, art, shape, pal; uniform vec2 size, full; uniform float gain, thr, time, tone, hasMask, artAspect; uniform vec3 wb; uniform vec4 head; uniform vec3 dim;
 vec3 C(vec2 p){ return texture(cam,p).rgb; }
 float L(vec3 c){ return dot(c,vec3(.299,.587,.114)); }
 vec3 W(vec2 p){ return min(C(p)*wb,1.); } // camera with the light's colour cast taken off the skin
@@ -15,6 +15,12 @@ float M(){ vec2 e=2./full; return (texture(mask,uv).r*2.+texture(mask,uv+e).r+te
 float H(vec2 p){ vec3 a=fract(vec3(p.xyx)*.1031); a+=dot(a,a.yzx+33.33); return fract((a.x+a.y)*a.z); }
 float near(float r){ float s=0.; for(int i=0;i<12;i++){ float a=float(i)*2.4, d=r*sqrt((float(i)+.5)/12.); s+=Y(uv+vec2(cos(a),sin(a))*d/full);} return s/12.; }
 vec4 over(vec4 a){ return a; }
+// How much this point is skin, 0..1. dim = (how blue the light is, cheek brightness, extra exposure for skin).
+// In blue light it looks wider to calm the noise, undoes the redness lost in shadow, and helps the neck under the chin.
+float skinAt(){ float n=dim.x; vec2 e=(2.+4.*n)/full; vec3 c=(W(uv)+W(uv+e)+W(uv-e)+W(uv+vec2(e.x,-e.y))+W(uv+vec2(-e.x,e.y)))/5.;
+  float l=L(c), d=(c.r-l)*181.8*mix(1.,clamp(dim.y/(l+.006),1.,2.2),n), lo=.26, hi=.6;
+  if(head.z>0.){ vec2 p=(uv-head.xy)/head.zw; float neck=n*(1.-smoothstep(.4,.75,abs(p.x)))*smoothstep(.5,.8,p.y)*(1.-smoothstep(1.3,1.65,p.y)); lo-=.3*neck; hi-=.3*neck; }
+  return smoothstep(tone*(lo-.12*n),tone*(hi-.12*n),d); }
 `;
 const ramp = (name, stops) => `vec3 ${name}(float v){ v*=255.; vec3 c=vec3(${stops[0][1].map(n => (n / 255).toFixed(4))});
 ${stops.slice(1).map(([x, c], i) => `c=mix(c,vec3(${c.map(n => (n / 255).toFixed(4))}),clamp((v-${stops[i][0]}.)/${x - stops[i][0]}.,0.,1.));`).join('\n')} return c; }\n`;
@@ -28,10 +34,8 @@ const SHADERS = {
     vec4 a=texture(art,q); o=vec4(mix(c,a.rgb,a.a),1); }`,
   gemini: ramp('red', [[0, [12, 10, 22]], [40, [48, 14, 14]], [85, [142, 32, 20]], [130, [212, 52, 32]], [185, [246, 74, 46]], [230, [255, 100, 68]], [255, [255, 142, 108]]]) +
     ramp('dark', [[0, [16, 10, 13]], [90, [31, 20, 22]], [170, [74, 56, 54]], [255, [182, 160, 152]]]) + `
-    float cr(vec2 p){ vec3 c=W(p); return (c.r-L(c))*.713*255.; }
     void main(){ vec3 bg=mix(vec3(2,98,186),vec3(0,80,166),q.y)/255.+(H(q*size)-.5)*.012;
-    vec2 e=2./full; float d=(cr(uv)+cr(uv+e)+cr(uv-e)+cr(uv+vec2(e.x,-e.y))+cr(uv+vec2(-e.x,e.y)))/5.;
-    float skin=smoothstep(tone*.26,tone*.6,d), y=min(Y(uv)*gain,1.);
+    float skin=skinAt(), y=min(Y(uv)*gain*mix(1.,dim.z,skin),1.);
     vec3 c=mix(bg,mix(dark(y),red(y),skin),M());
     vec4 s=texture(shape,uv); vec3 k=C(uv);
     vec3 t=k*.52+vec3(L(k))*.26+vec3(24,8,4)/255.;
@@ -80,7 +84,7 @@ class Renderer {
     gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     this.cam = this.texture(); this.mask = this.texture(); this.shape = this.texture(); this.blank = this.texture();
     this.shapeCv = document.createElement('canvas'); this.shapeCv.width = 640;
-    this.gain = 1; this.thr = .4; this.tone = 22; this.wb = [1, 1, 1]; this.head = [0, 0, 0, 0];
+    this.gain = 1; this.thr = .4; this.tone = 22; this.wb = [1, 1, 1]; this.head = [0, 0, 0, 0]; this.dim = [0, .4, 1];
   }
   program(frag) {
     const gl = this.gl, p = gl.createProgram();
@@ -121,12 +125,14 @@ class Renderer {
         const [r, g, b] = s.map(q => Math.max(q, 1)), cool = Math.min(1, Math.max(0, (1.55 - r / b) / .25)), l = r * .299 + g * .587 + b * .114;
         const t = [1.23, .95, .76], want = [r, g, b].map((q, i) => 1 + cool * (Math.min(2.2, Math.max(.5, t[i] * l / q)) - 1));
         this.wb = this.wb.map((q, i) => ease(q, want[i], .1));
+        const lit = l / s[3] / 255, lift = 1 + cool * (Math.min(2.8, Math.max(1, .52 / (lit * this.gain))) - 1);
+        this.dim = this.dim.map((q, i) => ease(q, [cool, lit, lift][i], .1));
       }
       const [a, c, m, n] = [10, 152, 234, 454].map(i => face[i]), H = Math.hypot((a.x - c.x) * this.canvas.width, (a.y - c.y) * this.canvas.height), V = Math.hypot((m.x - n.x) * this.canvas.width, (m.y - n.y) * this.canvas.height);
       const to = [(a.x + c.x) / 2 + .14 * (a.x - c.x), (a.y + c.y) / 2 + .14 * (a.y - c.y), Math.max(V * .68, H * .5) / this.canvas.width, H * .74 / this.canvas.height];
       this.head = this.head[2] ? this.head.map((q, i) => q + .6 * (to[i] - q)) : to;
       const v = [50, 280, 205, 425, 4, 195].map(i => { const x = Math.floor(face[i].x * w), y = Math.floor(face[i].y * h); if (x < 0 || y < 0 || x >= w || y >= h) return null; const k = (y * w + x) * 4, [r, g, b] = [0, 1, 2].map(j => Math.min(255, px[k + j] * this.wb[j])); return (r - (r * .299 + g * .587 + b * .114)) * .713; }).filter(x => x !== null).sort((a, b) => a - b);
-      if (v.length > 2) this.tone += .1 * (Math.min(47, Math.max(10, v[v.length >> 1])) - this.tone);
+      if (v.length > 2) this.tone += .1 * (Math.min(47, Math.max(10 - 6 * this.dim[0], v[v.length >> 1])) - this.tone);
     }
     this.ready = true;
   }
@@ -185,7 +191,7 @@ class Renderer {
     [this.cam, this.mask, art, this.shape, pal].forEach((x, i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, x); });
     ['cam', 'mask', 'art', 'shape', 'pal'].forEach((n, i) => u[n] && gl.uniform1i(u[n], i));
     gl.uniform4f(u.rect, r.x, r.y, r.w, r.h);
-    if (u.size) gl.uniform2f(u.size, w, h); if (u.full) gl.uniform2f(u.full, W, H); if (u.wb) gl.uniform3f(u.wb, ...this.wb); if (u.head) gl.uniform4f(u.head, ...this.head);
+    if (u.size) gl.uniform2f(u.size, w, h); if (u.full) gl.uniform2f(u.full, W, H); if (u.wb) gl.uniform3f(u.wb, ...this.wb); if (u.head) gl.uniform4f(u.head, ...this.head); if (u.dim) gl.uniform3f(u.dim, ...this.dim);
     for (const [n, v] of [['gain', this.gain], ['thr', this.thr], ['tone', this.tone], ['time', t], ['artAspect', panel?.cover.aspect || 1]]) if (u[n]) gl.uniform1f(u[n], v);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }

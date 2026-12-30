@@ -15,7 +15,7 @@ let panels = [], next = 0, box = null, lastStamp = -1e9, locked = false, openSin
 let tune = null, tuning = null; // this person's own pinch levels, and the samples while measuring them
 try { tune = JSON.parse(localStorage.getItem('pinch-levels-3')); } catch {}
 const tracks = { left: {}, right: {} };
-const stats = { ms: 0, frames: 0, lite: false };
+const stats = { ms: 0, frames: 0 };
 const light = { lo: 0, hi: 255, gamma: 1, lut: new Uint8ClampedArray(256) };
 
 const say = t => { $('msg').textContent = t; };
@@ -33,7 +33,6 @@ async function loadModels() {
     const s = new window[cls]({ locateFile: f => new URL(`v/${key}/${f}`, document.baseURI).href });
     s.setOptions(options); s.onResults(r => { results[key] = r; });
     await s.initialize();
-    m[key + 'Set'] = o => s.setOptions(o);
     m[key] = async image => { results[key] = null; await s.send({ image }); return results[key]; };
   };
   await add('h', 'hands.js', 'Hands', { maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: .4, minTrackingConfidence: .25 }, 'hand tracking (1 of 3)');
@@ -160,7 +159,7 @@ async function tunePinch() {
     // Never looser than a near touch, however wide this hand opens.
     const shut = Math.min(.28, Math.max(.24, lo + (hi - lo) * .15)); tune = { shut, open: Math.min(shut + .1, (shut + hi) / 2) };
     try { localStorage.setItem('pinch-levels-3', JSON.stringify(tune)); } catch {}
-    tip(`Done. Touching ${lo.toFixed(2)}, open ${hi.toFixed(2)}, limit ${shut.toFixed(2)}, ${Math.round(1000 / Math.max(stats.ms, 16))} looks a second${stats.lite ? ', fast mode' : ''}.`, 12000);
+    tip(`Done. Touching ${lo.toFixed(2)}, open ${hi.toFixed(2)}, limit ${shut.toFixed(2)}, ${Math.round(1000 / Math.max(stats.ms, 16))} looks a second.`, 12000);
   } finally { tuning = null; }
 }
 
@@ -173,16 +172,15 @@ async function step() {
   const seen = await models.h(small); update(readHands(seen?.multiHandLandmarks, t0), t0); showDots();
   const used = panels.map(p => p.cover); if (box) used.push(covers[next]);
   let face = null;
-  if (used.length) { const r = await models.s(small); if (r) gfx.upload(gfx.mask, r.segmentationMask); }
-  if (used.some(c => c.kind === 'gemini' || c.kind === 'saturation')) {
-    // On a slow device, look for the face every other frame so pinches are checked more often.
-    if (stats.ms < 50 || (stats.n = !stats.n)) { face = (await models.f(small))?.multiFaceLandmarks?.[0] || null; gfx.drawShape(face); }
-  }
+  // Hands are read on every frame. When the device is slow, the cut-out and the face take turns instead.
+  const wantFace = used.some(c => c.kind === 'gemini' || c.kind === 'saturation'), slow = stats.ms > 45, odd = (stats.n = !stats.n);
+  if (!used.length) stats.cut = false;
+  else if (!stats.cut || !slow || !odd || (!wantFace && stats.ms < 70)) { const r = await models.s(small); if (r) { gfx.upload(gfx.mask, r.segmentationMask); stats.cut = true; } }
+  if (wantFace && (!slow || odd)) { face = (await models.f(small))?.multiFaceLandmarks?.[0] || null; gfx.drawShape(face); }
   gfx.measure(tctx.getImageData(0, 0, 64, 48).data, 64, 48, face);
   gfx.upload(gfx.cam, snap); gfx.draw(panels, box, t0 / 1000);
   stats.ms += .1 * (performance.now() - t0 - stats.ms);
-  // The accurate hand model is worthless if it makes the picture too slow to catch a pinch.
-  if (++stats.frames > 60 && stats.ms > 90 && !stats.lite) { stats.lite = true; models.hSet({ modelComplexity: 0 }); }
+  stats.frames++; // never swap to the lighter hand model: it reads open fingers as touching
 }
 // A dot on each hand turns solid while it counts as pinched. On screen only, never in recordings.
 function showDots() {

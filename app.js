@@ -1,7 +1,7 @@
 // Camera, hand tracking, pinch-to-stamp, touch controls and recording.
 'use strict';
 const $ = id => document.getElementById(id);
-const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 500, FORGET = 1500, GRACE = 600, COOLDOWN = 500;
+const MIN_BOX = .05, MAX_PANELS = 6, HOLD = 500, FORGET = 1500, GRACE = 600, COOLDOWN = 500, RELEASE = 150;
 const covers = [
   { kind: 'silk', name: 'Silk Sonic', css: '#c48c59;color:#593630' }, { kind: 'gemini', name: 'Gemini Rights', css: '#0262ba' },
   { kind: 'never', name: 'Never Enough', css: 'linear-gradient(#1622bc 20%,#060019 60%)' }, { kind: 'red', name: 'Red', css: '#ed3d35' }];
@@ -10,7 +10,7 @@ const snap = document.createElement('canvas'), sctx = snap.getContext('2d');
 const small = document.createElement('canvas'), smctx = small.getContext('2d', { willReadFrequently: true });
 const tiny = document.createElement('canvas'), tctx = tiny.getContext('2d', { willReadFrequently: true }); tiny.width = 64; tiny.height = 48;
 let gfx, models, stream, mirrored = true, facing = 'user', running = false, oneHand = true;
-let panels = [], next = 0, box = null, lastStamp = -1e9, recorder = null, clipBlob = null, tipTimer;
+let panels = [], next = 0, box = null, lastStamp = -1e9, locked = false, openSince = 0, recorder = null, clipBlob = null, tipTimer;
 const tracks = { left: {}, right: {} };
 const stats = { ms: 0 };
 
@@ -38,15 +38,17 @@ async function loadModels() {
 }
 
 // Pinch state of one hand. It learns how wide this hand opens, so a clear squeeze counts even if
-// the fingertips never quite touch, and a small release is enough to be ready for the next pinch.
+// the fingertips never quite touch. Letting go must last a moment, so jitter in a held pinch is ignored.
 function readPinch(t, ratio, now, isNew) {
-  if (isNew) { t.pinched = ratio < .32; t.fresh = false; t.high = t.low = ratio; return; }
+  if (isNew) { t.pinched = ratio < .4; t.fresh = false; t.high = t.calm = ratio; t.opening = 0; return; }
   if (t.pinched) {
-    t.low = Math.min(t.low, ratio);
-    if (ratio > .5 || (ratio > .3 && ratio > t.low * 1.8)) { t.pinched = false; t.high = ratio; }
+    t.calm += .35 * (ratio - t.calm);
+    if (t.calm <= .5) t.opening = 0;
+    else if (!t.opening) t.opening = now;
+    else if (now - t.opening >= RELEASE) { t.pinched = false; t.high = ratio; t.opening = 0; }
   } else {
     t.high = Math.max(t.high * .99, ratio);
-    if (ratio < .32 || (ratio < .45 && ratio < t.high * .5)) { t.pinched = true; t.fresh = true; t.closed = now; t.low = ratio; }
+    if (ratio < .32 || (ratio < .45 && ratio < t.high * .5)) { t.pinched = true; t.fresh = true; t.closed = now; t.calm = ratio; }
   }
 }
 // A new pinch waits a moment for the other hand, so both need not close on the same frame.
@@ -86,6 +88,14 @@ function update(hands, now) {
   const c = v => Math.min(1, Math.max(0, v)), [a, b] = hands;
   const x0 = c(Math.min(a.x, b.x)), x1 = c(Math.max(a.x, b.x)), y0 = c(Math.min(a.y, b.y)), y1 = c(Math.max(a.y, b.y));
   if (x1 - x0 > MIN_BOX && y1 - y0 > MIN_BOX) box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  // After a stamp nothing more can happen until every hand has let go, so one hold is one cover.
+  if (locked) {
+    a.fresh = b.fresh = false;
+    if (a.pinched || b.pinched) openSince = 0;
+    else if (!openSince) openSince = now;
+    else if (now - openSince >= RELEASE) locked = false;
+    return;
+  }
   const p = pinching(a, now), q = pinching(b, now);
   if (box && now - lastStamp > COOLDOWN && (oneHand ? p || q : p && q)) stamp(now);
 }
@@ -94,7 +104,7 @@ function stamp(now = performance.now()) {
   panels.push({ cover: covers[next], rect: { ...box } });
   if (panels.length > MAX_PANELS) gfx.free(panels.shift());
   next = (next + 1) % covers.length; drawCovers();
-  lastStamp = now; tracks.left.fresh = tracks.right.fresh = false;
+  lastStamp = now; locked = true; openSince = 0; tracks.left.fresh = tracks.right.fresh = false;
 }
 
 function resize() {
